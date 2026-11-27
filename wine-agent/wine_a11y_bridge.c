@@ -23,6 +23,7 @@
 #define WM_CLIENT_CMD (WM_USER + 101)
 #define BRIDGE_WND_CLASS L"WineA11yBridgeMsgWnd"
 #define MENU_COPYDATA_ID 0x4D454E55  /* 'MENU' */
+#define CHAR_COPYDATA_ID 0x43484152  /* 'CHAR' */
 
 typedef struct {
     DWORD pid;
@@ -31,6 +32,11 @@ typedef struct {
     BOOL closed;
     wchar_t text[256];
 } MenuSelectMsg;
+
+typedef struct {
+    DWORD pid;
+    wchar_t ch;
+} TypedCharMsg;
 
 static SOCKET g_listen_sock = INVALID_SOCKET;
 static SOCKET g_client_sock = INVALID_SOCKET;
@@ -199,11 +205,15 @@ static void serialize_node_with_ia(HWND hwnd, LONG idObject, LONG idChild,
 
     BSTR uiaName = NULL;
     CONTROLTYPEID uiaType = 0;
-    if (g_uia && idChild == CHILDID_SELF) {
+    if (g_uia && idChild == CHILDID_SELF && ((!accName && !wtext[0]) || accRole == 0)) {
         IUIAutomationElement *elem = NULL;
         if (SUCCEEDED(IUIAutomation_ElementFromHandle(g_uia, (UIA_HWND)hwnd, &elem)) && elem) {
-            IUIAutomationElement_get_CurrentName(elem, &uiaName);
-            IUIAutomationElement_get_CurrentControlType(elem, &uiaType);
+            if (!accName && !wtext[0]) {
+                IUIAutomationElement_get_CurrentName(elem, &uiaName);
+            }
+            if (accRole == 0) {
+                IUIAutomationElement_get_CurrentControlType(elem, &uiaType);
+            }
             IUIAutomationElement_Release(elem);
         }
     }
@@ -282,6 +292,22 @@ static void emit_menu_item_focus(DWORD pid, UINT item, const wchar_t *name) {
 static LRESULT CALLBACK bridge_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_COPYDATA && lParam) {
         COPYDATASTRUCT *cds = (COPYDATASTRUCT *)lParam;
+        if (cds->dwData == CHAR_COPYDATA_ID && cds->cbData == sizeof(TypedCharMsg)) {
+            const TypedCharMsg *cm = (const TypedCharMsg *)cds->lpData;
+            wchar_t ws[2] = { cm->ch, L'\0' };
+            char *buf = NULL;
+            size_t cap = 0, len = 0;
+            char hdr[160];
+            snprintf(hdr, sizeof(hdr),
+                     "{\"type\":\"event\",\"event\":\"typedCharacter\",\"hwnd\":\"0x%llx\",\"pid\":%lu,\"ch\":",
+                     (unsigned long long)(ULONG_PTR)wParam, cm->pid);
+            append_str(&buf, &cap, &len, hdr);
+            append_json_wstr(&buf, &cap, &len, ws);
+            append_str(&buf, &cap, &len, "}");
+            send_line(buf);
+            free(buf);
+            return 1;
+        }
         if (cds->dwData == MENU_COPYDATA_ID && cds->cbData == sizeof(MenuSelectMsg)) {
             const MenuSelectMsg *m = (const MenuSelectMsg *)cds->lpData;
             if (m->closed) {
@@ -521,6 +547,8 @@ static DWORD WINAPI net_thread_proc(LPVOID arg) {
             Sleep(50);
             continue;
         }
+        BOOL nodelay = TRUE;
+        setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
         EnterCriticalSection(&g_sock_lock);
         if (g_client_sock != INVALID_SOCKET) closesocket(g_client_sock);
         g_client_sock = cli;
@@ -598,6 +626,7 @@ int main(int argc, char **argv) {
 
     HMODULE hook_dll = NULL;
     HHOOK menu_hook = NULL;
+    HHOOK getmsg_hook = NULL;
     wchar_t exe_path[MAX_PATH] = L"";
     if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) > 0) {
         wchar_t *slash = wcsrchr(exe_path, L'\\');
@@ -608,6 +637,10 @@ int main(int argc, char **argv) {
                 HOOKPROC hp = (HOOKPROC)GetProcAddress(hook_dll, "wine_menu_hook_proc");
                 if (hp) {
                     menu_hook = SetWindowsHookExW(WH_CALLWNDPROC, hp, hook_dll, 0);
+                }
+                HOOKPROC gp = (HOOKPROC)GetProcAddress(hook_dll, "wine_getmsg_hook_proc");
+                if (gp) {
+                    getmsg_hook = SetWindowsHookExW(WH_GETMESSAGE, gp, hook_dll, 0);
                 }
             }
         }
@@ -636,6 +669,7 @@ int main(int argc, char **argv) {
     }
 
     g_running = 0;
+    if (getmsg_hook) UnhookWindowsHookEx(getmsg_hook);
     if (menu_hook) UnhookWindowsHookEx(menu_hook);
     if (hook_dll) FreeLibrary(hook_dll);
     if (msg_wnd) DestroyWindow(msg_wnd);

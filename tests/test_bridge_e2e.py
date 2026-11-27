@@ -74,7 +74,7 @@ def main() -> int:
 		)
 
 		focus_node = None
-		for _ in range(50):
+		for _ in range(80):
 			node = client.get_focus()
 			if node and node.get("className") not in ("", "#32769"):
 				focus_node = node

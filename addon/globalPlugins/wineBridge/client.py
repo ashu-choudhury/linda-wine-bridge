@@ -35,6 +35,7 @@ class WineBridgeClient:
 
 	def connect(self, timeout: float = 2.0) -> None:
 		sock = socket.create_connection((self.host, self.port), timeout=timeout)
+		sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 		sock.settimeout(None)
 		self._sock = sock
 		self._closed = False

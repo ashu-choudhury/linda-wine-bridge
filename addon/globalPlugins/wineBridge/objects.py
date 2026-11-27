@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import TYPE_CHECKING, Any
 
 import appModuleHandler
@@ -114,9 +115,12 @@ class WineEditTextInfo(textInfos.offsets.OffsetsTextInfo):
 
 	def __init__(self, obj: WineNVDAObject, position: Any) -> None:
 		if position in (textInfos.POSITION_CARET, textInfos.POSITION_SELECTION):
-			fresh = obj.client.get_node(obj.hwnd)
-			if fresh:
-				obj._node = fresh
+			now = time.monotonic()
+			if now - obj._last_refresh_ts > 0.035:
+				fresh = obj.client.get_node(obj.hwnd)
+				if fresh:
+					obj._node = fresh
+				obj._last_refresh_ts = time.monotonic()
 		super().__init__(obj, position)
 
 	def _getStoryText(self) -> str:
@@ -159,6 +163,7 @@ class WineNVDAObject(NVDAObject):
 		self.client = client
 		self._node = node
 		self._linux_pid = linux_pid
+		self._last_refresh_ts: float = time.monotonic()
 		self.hwnd: str = node.get("hwnd", "0x0")
 		super().__init__()
 

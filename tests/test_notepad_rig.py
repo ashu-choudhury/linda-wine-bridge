@@ -30,6 +30,8 @@ schemaVersion = 25
 	showWelcomeDialogAtStartup = False
 [speech]
 	synth = transcript
+[keyboard]
+	speakTypedCharacters = 1
 [braille]
 	display = noBraille
 [featureFlag]
@@ -145,10 +147,21 @@ def main() -> int:
 					break
 				time.sleep(0.25)
 			print("Step 1 (initial focus):", spoken_1)
-			assert any("edit" in s.lower() for s in spoken_1), f"Expected Notepad edit focus, got {spoken_1}"
+			assert any("edit" in s.lower() for s in spoken_1), (
+				f"Expected Notepad edit focus, got {spoken_1}; "
+				f"log={nvda_log.read_text(encoding='utf-8', errors='replace')[-1500:]}"
+			)
 
-			# 2. Type multi-line HTML into Notepad and test Up/Down/Left/Right arrow reading
-			subprocess.run(["/usr/bin/xdotool", "type", "--delay", "20", "<html>"], env=env, check=False)
+			# 2. Type multi-line HTML into Notepad and test typed-char echo + Up/Down/Left/Right arrows
+			count_before_type = len(_read_spoken(transcript))
+			subprocess.run(["/usr/bin/xdotool", "type", "--delay", "25", "<html>"], env=env, check=False)
+			time.sleep(0.8)
+			spoken_typed = _read_spoken(transcript)[count_before_type:]
+			print("Step 2a (typed chars):", spoken_typed)
+			assert any("h" in s.lower() or "t" in s.lower() for s in spoken_typed), (
+				f"Expected typed character echo for <html>; got {spoken_typed}; "
+				f"log={nvda_log.read_text(encoding='utf-8', errors='replace')[-1500:]}"
+			)
 			subprocess.run(["/usr/bin/xdotool", "key", "Return"], env=env, check=False)
 			subprocess.run(["/usr/bin/xdotool", "type", "--delay", "20", "<body>"], env=env, check=False)
 			subprocess.run(["/usr/bin/xdotool", "key", "Return"], env=env, check=False)

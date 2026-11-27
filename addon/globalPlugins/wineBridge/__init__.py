@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+import api
 import controlTypes
 import eventHandler
 import globalPluginHandler
@@ -91,6 +92,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def terminate(self) -> None:
 		self._stop_event.set()
+		spy = getattr(self, "_spy_proc", None)
+		if spy is not None and spy.poll() is None:
+			spy.terminate()
 		for client in self._clients.values():
 			client.close()
 		self._clients.clear()
@@ -100,37 +104,80 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._procs.clear()
 		super().terminate()
 
+	def _handle_active_wid(self, wid: str | None) -> None:
+		if not wid or wid == "0x0":
+			return
+		pid = 0
+		wm_class = ""
+		try:
+			props = subprocess.check_output(
+				["xprop", "-id", wid, "_NET_WM_PID", "WM_CLASS"],
+				stderr=subprocess.DEVNULL,
+				timeout=1.0,
+			).decode("utf-8", "replace")
+			for line in props.splitlines():
+				if line.startswith("_NET_WM_PID") and "=" in line:
+					try:
+						pid = int(line.split("=", 1)[1].strip())
+					except ValueError:
+						pass
+				elif line.startswith("WM_CLASS") and "=" in line:
+					wm_class = line.split("=", 1)[1].strip()
+		except (OSError, subprocess.SubprocessError):
+			return
+
+		is_wine = _is_x11_wine_window(pid, wm_class)
+		if wid != self._last_wid or (is_wine and self._active_prefix is None):
+			log.info(
+				"wineBridge: X11 active changed wid=%s->%s pid=%s cls=%r is_wine=%s",
+				self._last_wid,
+				wid,
+				pid,
+				wm_class,
+				is_wine,
+			)
+			self._last_wid = wid
+			if is_wine:
+				info = inspect_wine_process(pid) if pid > 0 else WineProcessInfo(
+					pid=0,
+					wine_prefix=os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine"),
+					display=os.environ.get("DISPLAY"),
+					wayland_display=os.environ.get("WAYLAND_DISPLAY"),
+					wine_bin=shutil.which("wine") or "/usr/bin/wine",
+					port=47110,
+				)
+				if info is not None:
+					self._activate_wine_prefix(info)
+			else:
+				self._active_prefix = None
+
 	def _watch_foreground_loop(self) -> None:
+		self._spy_proc: subprocess.Popen[bytes] | None = None
 		while not self._stop_event.is_set():
-			try:
-				wid, pid, wm_class = _get_x11_active_window_info()
-				is_wine = _is_x11_wine_window(pid, wm_class)
-				if wid != self._last_wid or (is_wine and self._active_prefix is None):
-					log.info(
-						"wineBridge: X11 active changed wid=%s->%s pid=%s cls=%r is_wine=%s",
-						self._last_wid,
-						wid,
-						pid,
-						wm_class,
-						is_wine,
+			if os.environ.get("DISPLAY") and shutil.which("xprop"):
+				try:
+					self._spy_proc = subprocess.Popen(
+						["xprop", "-root", "-spy", "_NET_ACTIVE_WINDOW"],
+						stdout=subprocess.PIPE,
+						stderr=subprocess.DEVNULL,
 					)
-					self._last_wid = wid
-					if is_wine:
-						info = inspect_wine_process(pid) if pid > 0 else WineProcessInfo(
-							pid=0,
-							wine_prefix=os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine"),
-							display=os.environ.get("DISPLAY"),
-							wayland_display=os.environ.get("WAYLAND_DISPLAY"),
-							wine_bin=shutil.which("wine") or "/usr/bin/wine",
-							port=47110,
-						)
-						if info is not None:
-							self._activate_wine_prefix(info)
-					elif wid is not None:
-						self._active_prefix = None
-			except Exception as e:
-				log.warning("wineBridge: watcher error: %s", e)
-			self._stop_event.wait(0.15)
+					assert self._spy_proc.stdout is not None
+					for raw_line in self._spy_proc.stdout:
+						if self._stop_event.is_set():
+							break
+						line = raw_line.decode("utf-8", "replace")
+						if "window id #" in line:
+							wid = line.split("window id #", 1)[1].strip().split()[0].rstrip(",")
+							self._handle_active_wid(wid)
+				except Exception as e:
+					log.warning("wineBridge: xprop -spy error: %s", e)
+				finally:
+					if self._spy_proc is not None and self._spy_proc.poll() is None:
+						self._spy_proc.terminate()
+					self._spy_proc = None
+				self._stop_event.wait(0.25)
+			else:
+				self._stop_event.wait(0.5)
 
 	def _activate_wine_prefix(self, info: WineProcessInfo) -> None:
 		self._active_prefix = info.wine_prefix
@@ -267,10 +314,32 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					return
 			else:
 				return
+
+		if ev == "typedCharacter":
+			ch = msg.get("ch")
+			if isinstance(ch, str) and ch:
+				focus = api.getFocusObject()
+				if isinstance(focus, WineNVDAObject):
+					queueHandler.queueFunction(
+						queueHandler.eventQueue,
+						eventHandler.queueEvent,
+						"typedCharacter",
+						focus,
+						ch=ch,
+					)
+			return
+
 		client = self._clients.get(prefix)
 		node = msg.get("node")
 		if client is None or not isinstance(node, dict):
 			return
+
+		if ev == "valueChange":
+			focus = api.getFocusObject()
+			if isinstance(focus, WineNVDAObject) and focus.hwnd == node.get("hwnd"):
+				focus._node = node
+				focus._last_refresh_ts = time.monotonic()
+
 		wine_obj = WineNVDAObject(client=client, node=node, linux_pid=self._active_linux_pid)
 		nvda_ev = {
 			"focus": "gainFocus",

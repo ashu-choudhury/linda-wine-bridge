@@ -124,7 +124,7 @@ def main() -> int:
 			apps = [
 				("winecfg.exe", ["Tab"], "Wine configuration"),
 				("regedit.exe", ["Down", "Tab"], "Tree View"),
-				("taskmgr.exe", ["Tab"], "Task Manager"),
+				("taskmgr.exe", ["Tab"], "New Task"),
 			]
 			for exe, keys, expected in apps:
 				before = len(_read_spoken(transcript))

@@ -12,6 +12,7 @@
 
 #define BRIDGE_WND_CLASS L"WineA11yBridgeMsgWnd"
 #define MENU_COPYDATA_ID 0x4D454E55  /* 'MENU' */
+#define CHAR_COPYDATA_ID 0x43484152  /* 'CHAR' */
 
 typedef struct {
     DWORD pid;
@@ -20,6 +21,11 @@ typedef struct {
     BOOL closed;
     wchar_t text[256];
 } MenuSelectMsg;
+
+typedef struct {
+    DWORD pid;
+    wchar_t ch;
+} TypedCharMsg;
 
 static void clean_menu_text(const wchar_t *src, wchar_t *dst, size_t dst_sz) {
     size_t j = 0;
@@ -38,6 +44,31 @@ static void clean_menu_text(const wchar_t *src, wchar_t *dst, size_t dst_sz) {
         dst[j++] = src[i];
     }
     dst[j] = L'\0';
+}
+
+__declspec(dllexport) LRESULT CALLBACK wine_getmsg_hook_proc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION && wParam == PM_REMOVE && lParam) {
+        MSG *m = (MSG *)lParam;
+        if (m->message == WM_CHAR) {
+            wchar_t ch = (wchar_t)m->wParam;
+            if (ch >= 0x20 || ch == L'\b' || ch == L'\r' || ch == L'\t') {
+                HWND bridge = FindWindowW(BRIDGE_WND_CLASS, NULL);
+                if (bridge) {
+                    TypedCharMsg cmsg;
+                    cmsg.pid = GetCurrentProcessId();
+                    cmsg.ch = ch;
+                    COPYDATASTRUCT cds;
+                    cds.dwData = CHAR_COPYDATA_ID;
+                    cds.cbData = sizeof(cmsg);
+                    cds.lpData = &cmsg;
+                    DWORD_PTR res = 0;
+                    SendMessageTimeoutW(bridge, WM_COPYDATA, (WPARAM)m->hwnd, (LPARAM)&cds,
+                                        SMTO_ABORTIFHUNG, 50, &res);
+                }
+            }
+        }
+    }
+    return CallNextHookEx(NULL, code, wParam, lParam);
 }
 
 __declspec(dllexport) LRESULT CALLBACK wine_menu_hook_proc(int code, WPARAM wParam, LPARAM lParam) {
