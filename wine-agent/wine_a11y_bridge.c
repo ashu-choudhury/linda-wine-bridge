@@ -22,21 +22,30 @@
 #define DEFAULT_PORT 47110
 #define WM_CLIENT_CMD (WM_USER + 101)
 #define BRIDGE_WND_CLASS L"WineA11yBridgeMsgWnd"
-#define MENU_COPYDATA_ID 0x4D454E55  /* 'MENU' */
-#define CHAR_COPYDATA_ID 0x43484152  /* 'CHAR' */
+#define RING_NAME L"Local\\WineA11yRing"
+#define WM_HOOK_EVENT (WM_USER + 200)
+#define RING_SLOTS 64
+
+#define EVT_MENU_SELECT 1
+#define EVT_MENU_CLOSE  2
+#define EVT_TYPED_CHAR  3
 
 typedef struct {
+    DWORD kind;
     DWORD pid;
+    HWND hwnd;
     UINT item;
     UINT flags;
-    BOOL closed;
     wchar_t text[256];
-} MenuSelectMsg;
+} HookRingSlot;
 
 typedef struct {
-    DWORD pid;
-    wchar_t ch;
-} TypedCharMsg;
+    volatile LONG write_idx;
+    HookRingSlot slots[RING_SLOTS];
+} HookRingBuffer;
+
+static HookRingBuffer *g_ring = NULL;
+static HANDLE g_ring_map = NULL;
 
 static SOCKET g_listen_sock = INVALID_SOCKET;
 static SOCKET g_client_sock = INVALID_SOCKET;
@@ -290,52 +299,47 @@ static void emit_menu_item_focus(DWORD pid, UINT item, const wchar_t *name) {
 }
 
 static LRESULT CALLBACK bridge_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_COPYDATA && lParam) {
-        COPYDATASTRUCT *cds = (COPYDATASTRUCT *)lParam;
-        if (cds->dwData == CHAR_COPYDATA_ID && cds->cbData == sizeof(TypedCharMsg)) {
-            const TypedCharMsg *cm = (const TypedCharMsg *)cds->lpData;
-            wchar_t ws[2] = { cm->ch, L'\0' };
+    if (msg == WM_HOOK_EVENT && g_ring) {
+        LONG idx = ((LONG)wParam) & (RING_SLOTS - 1);
+        HookRingSlot slot = g_ring->slots[idx];
+        if (slot.kind == EVT_TYPED_CHAR) {
+            wchar_t ws[2] = { slot.text[0], L'\0' };
             char *buf = NULL;
             size_t cap = 0, len = 0;
             char hdr[160];
             snprintf(hdr, sizeof(hdr),
                      "{\"type\":\"event\",\"event\":\"typedCharacter\",\"hwnd\":\"0x%llx\",\"pid\":%lu,\"ch\":",
-                     (unsigned long long)(ULONG_PTR)wParam, cm->pid);
+                     (unsigned long long)(ULONG_PTR)slot.hwnd, slot.pid);
             append_str(&buf, &cap, &len, hdr);
             append_json_wstr(&buf, &cap, &len, ws);
             append_str(&buf, &cap, &len, "}");
             send_line(buf);
             free(buf);
-            return 1;
-        }
-        if (cds->dwData == MENU_COPYDATA_ID && cds->cbData == sizeof(MenuSelectMsg)) {
-            const MenuSelectMsg *m = (const MenuSelectMsg *)cds->lpData;
-            if (m->closed) {
-                HWND fg = GetForegroundWindow();
-                HWND target = fg;
-                if (fg && IsWindow(fg)) {
-                    DWORD tid = GetWindowThreadProcessId(fg, NULL);
-                    GUITHREADINFO gti;
-                    memset(&gti, 0, sizeof(gti));
-                    gti.cbSize = sizeof(gti);
-                    if (GetGUIThreadInfo(tid, &gti) && gti.hwndFocus) {
-                        target = gti.hwndFocus;
-                    }
+        } else if (slot.kind == EVT_MENU_CLOSE) {
+            HWND fg = GetForegroundWindow();
+            HWND target = fg;
+            if (fg && IsWindow(fg)) {
+                DWORD tid = GetWindowThreadProcessId(fg, NULL);
+                GUITHREADINFO gti;
+                memset(&gti, 0, sizeof(gti));
+                gti.cbSize = sizeof(gti);
+                if (GetGUIThreadInfo(tid, &gti) && gti.hwndFocus) {
+                    target = gti.hwndFocus;
                 }
-                if (target && IsWindow(target)) {
-                    char *buf = NULL;
-                    size_t cap = 0, len = 0;
-                    append_str(&buf, &cap, &len, "{\"type\":\"event\",\"event\":\"focus\",\"node\":");
-                    serialize_node(target, OBJID_CLIENT, CHILDID_SELF, &buf, &cap, &len);
-                    append_str(&buf, &cap, &len, "}");
-                    send_line(buf);
-                    free(buf);
-                }
-            } else if (m->text[0]) {
-                emit_menu_item_focus(m->pid, m->item, m->text);
             }
-            return 1;
+            if (target && IsWindow(target)) {
+                char *buf = NULL;
+                size_t cap = 0, len = 0;
+                append_str(&buf, &cap, &len, "{\"type\":\"event\",\"event\":\"focus\",\"node\":");
+                serialize_node(target, OBJID_CLIENT, CHILDID_SELF, &buf, &cap, &len);
+                append_str(&buf, &cap, &len, "}");
+                send_line(buf);
+                free(buf);
+            }
+        } else if (slot.kind == EVT_MENU_SELECT && slot.text[0]) {
+            emit_menu_item_focus(slot.pid, slot.item, slot.text);
         }
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -362,9 +366,17 @@ static void CALLBACK win_event_proc(
     HWINEVENTHOOK hook, DWORD event, HWND hwnd,
     LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime
 ) {
-    (void)hook; (void)dwEventThread; (void)dwmsEventTime;
+    (void)hook; (void)dwmsEventTime;
     const char *ename = event_name(event);
     if (!ename || !hwnd || !IsWindow(hwnd)) return;
+
+    GUITHREADINFO gti;
+    memset(&gti, 0, sizeof(gti));
+    gti.cbSize = sizeof(gti);
+    if (dwEventThread && GetGUIThreadInfo(dwEventThread, &gti) &&
+        (gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE))) {
+        return;
+    }
 
     if (event == EVENT_OBJECT_FOCUS) g_last_focus_hwnd = hwnd;
     else if (event == EVENT_SYSTEM_FOREGROUND) g_last_fg_hwnd = hwnd;
@@ -615,6 +627,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    g_ring_map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                    sizeof(HookRingBuffer), RING_NAME);
+    if (g_ring_map) {
+        g_ring = (HookRingBuffer *)MapViewOfFile(g_ring_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(HookRingBuffer));
+        if (g_ring) memset(g_ring, 0, sizeof(HookRingBuffer));
+    }
+
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = bridge_wnd_proc;
@@ -673,6 +692,8 @@ int main(int argc, char **argv) {
     if (menu_hook) UnhookWindowsHookEx(menu_hook);
     if (hook_dll) FreeLibrary(hook_dll);
     if (msg_wnd) DestroyWindow(msg_wnd);
+    if (g_ring) UnmapViewOfFile(g_ring);
+    if (g_ring_map) CloseHandle(g_ring_map);
     if (hook) UnhookWinEvent(hook);
     if (g_listen_sock != INVALID_SOCKET) closesocket(g_listen_sock);
     if (net_thread) CloseHandle(net_thread);

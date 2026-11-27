@@ -95,6 +95,17 @@ def main() -> int:
 		env = os.environ.copy()
 		env["LINDA_TRANSCRIPT_FILE"] = str(transcript)
 		env["PATH"] = f"/usr/bin:{env.get('PATH', '')}"
+		test_prefix = Path.home() / ".cache" / "linda-wine-test-prefix"
+		if not (test_prefix / "system.reg").is_file():
+			test_prefix.mkdir(parents=True, exist_ok=True)
+			subprocess.run(
+				["/usr/bin/wineboot", "--init"],
+				env={**env, "WINEPREFIX": str(test_prefix), "WINEDLLOVERRIDES": "mscoree,mshtml="},
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+				check=False,
+			)
+		env["WINEPREFIX"] = str(test_prefix)
 		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
 			s.bind(("127.0.0.1", 0))
 			env["LINDA_WINE_BRIDGE_PORT"] = str(s.getsockname()[1])
@@ -125,6 +136,7 @@ def main() -> int:
 				("winecfg.exe", ["Tab"], "Wine configuration"),
 				("regedit.exe", ["Down", "Tab"], "Tree View"),
 				("taskmgr.exe", ["Tab"], "New Task"),
+				("winefile.exe", ["Tab"], "list"),
 			]
 			for exe, keys, expected in apps:
 				before = len(_read_spoken(transcript))

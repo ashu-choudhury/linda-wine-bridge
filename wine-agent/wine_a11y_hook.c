@@ -1,9 +1,9 @@
 /*
- * wine_a11y_hook.c — In-process WH_CALLWNDPROC hook DLL for Wine menus.
+ * wine_a11y_hook.c — Lock-free in-process WH_CALLWNDPROC + WH_GETMESSAGE hook DLL.
  *
- * Captures WM_MENUSELECT inside target Wine processes (where HMENU handles
- * are valid) and forwards the highlighted menu item text (or menu close)
- * via WM_COPYDATA to wine-a11y-bridge.exe.
+ * Captures WM_CHAR and WM_MENUSELECT inside target Wine processes and writes
+ * events into a shared-memory ring buffer ("Local\WineA11yRing"), notifying
+ * wine-a11y-bridge.exe via asynchronous PostMessageW (never blocks or deadlocks).
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -11,21 +11,54 @@
 #include <wchar.h>
 
 #define BRIDGE_WND_CLASS L"WineA11yBridgeMsgWnd"
-#define MENU_COPYDATA_ID 0x4D454E55  /* 'MENU' */
-#define CHAR_COPYDATA_ID 0x43484152  /* 'CHAR' */
+#define RING_NAME L"Local\\WineA11yRing"
+#define WM_HOOK_EVENT (WM_USER + 200)
+#define RING_SLOTS 64
+
+#define EVT_MENU_SELECT 1
+#define EVT_MENU_CLOSE  2
+#define EVT_TYPED_CHAR  3
 
 typedef struct {
+    DWORD kind;
     DWORD pid;
+    HWND hwnd;
     UINT item;
     UINT flags;
-    BOOL closed;
     wchar_t text[256];
-} MenuSelectMsg;
+} HookRingSlot;
 
 typedef struct {
-    DWORD pid;
-    wchar_t ch;
-} TypedCharMsg;
+    volatile LONG write_idx;
+    HookRingSlot slots[RING_SLOTS];
+} HookRingBuffer;
+
+static HookRingBuffer *g_ring = NULL;
+static HANDLE g_map = NULL;
+
+static HookRingBuffer *get_ring(void) {
+    if (g_ring) return g_ring;
+    HANDLE h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, RING_NAME);
+    if (!h) return NULL;
+    HookRingBuffer *p = (HookRingBuffer *)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(HookRingBuffer));
+    if (!p) {
+        CloseHandle(h);
+        return NULL;
+    }
+    g_map = h;
+    g_ring = p;
+    return g_ring;
+}
+
+static void push_ring_event(const HookRingSlot *src) {
+    HWND bridge = FindWindowW(BRIDGE_WND_CLASS, NULL);
+    if (!bridge) return;
+    HookRingBuffer *ring = get_ring();
+    if (!ring) return;
+    LONG idx = (InterlockedIncrement(&ring->write_idx) - 1) & (RING_SLOTS - 1);
+    ring->slots[idx] = *src;
+    PostMessageW(bridge, WM_HOOK_EVENT, (WPARAM)idx, 0);
+}
 
 static void clean_menu_text(const wchar_t *src, wchar_t *dst, size_t dst_sz) {
     size_t j = 0;
@@ -52,19 +85,13 @@ __declspec(dllexport) LRESULT CALLBACK wine_getmsg_hook_proc(int code, WPARAM wP
         if (m->message == WM_CHAR) {
             wchar_t ch = (wchar_t)m->wParam;
             if (ch >= 0x20 || ch == L'\b' || ch == L'\r' || ch == L'\t') {
-                HWND bridge = FindWindowW(BRIDGE_WND_CLASS, NULL);
-                if (bridge) {
-                    TypedCharMsg cmsg;
-                    cmsg.pid = GetCurrentProcessId();
-                    cmsg.ch = ch;
-                    COPYDATASTRUCT cds;
-                    cds.dwData = CHAR_COPYDATA_ID;
-                    cds.cbData = sizeof(cmsg);
-                    cds.lpData = &cmsg;
-                    DWORD_PTR res = 0;
-                    SendMessageTimeoutW(bridge, WM_COPYDATA, (WPARAM)m->hwnd, (LPARAM)&cds,
-                                        SMTO_ABORTIFHUNG, 50, &res);
-                }
+                HookRingSlot slot;
+                memset(&slot, 0, sizeof(slot));
+                slot.kind = EVT_TYPED_CHAR;
+                slot.pid = GetCurrentProcessId();
+                slot.hwnd = m->hwnd;
+                slot.text[0] = ch;
+                push_ring_event(&slot);
             }
         }
     }
@@ -75,33 +102,26 @@ __declspec(dllexport) LRESULT CALLBACK wine_menu_hook_proc(int code, WPARAM wPar
     if (code >= 0 && lParam) {
         CWPSTRUCT *cwp = (CWPSTRUCT *)lParam;
         if (cwp->message == WM_MENUSELECT) {
-            HWND bridge = FindWindowW(BRIDGE_WND_CLASS, NULL);
-            if (bridge) {
-                MenuSelectMsg msg;
-                memset(&msg, 0, sizeof(msg));
-                msg.pid = GetCurrentProcessId();
-                msg.item = LOWORD(cwp->wParam);
-                msg.flags = HIWORD(cwp->wParam);
-                HMENU hMenu = (HMENU)cwp->lParam;
+            HookRingSlot slot;
+            memset(&slot, 0, sizeof(slot));
+            slot.pid = GetCurrentProcessId();
+            slot.hwnd = cwp->hwnd;
+            slot.item = LOWORD(cwp->wParam);
+            slot.flags = HIWORD(cwp->wParam);
+            HMENU hMenu = (HMENU)cwp->lParam;
 
-                if (msg.flags == 0xFFFF && hMenu == NULL) {
-                    msg.closed = TRUE;
-                } else if (hMenu) {
-                    wchar_t raw[256] = L"";
-                    UINT byPos = (msg.flags & MF_POPUP) ? MF_BYPOSITION : MF_BYCOMMAND;
-                    if (GetMenuStringW(hMenu, msg.item, raw, 256, byPos) > 0) {
-                        clean_menu_text(raw, msg.text, 256);
+            if (slot.flags == 0xFFFF && hMenu == NULL) {
+                slot.kind = EVT_MENU_CLOSE;
+                push_ring_event(&slot);
+            } else if (hMenu) {
+                wchar_t raw[256] = L"";
+                UINT byPos = (slot.flags & MF_POPUP) ? MF_BYPOSITION : MF_BYCOMMAND;
+                if (GetMenuStringW(hMenu, slot.item, raw, 256, byPos) > 0) {
+                    slot.kind = EVT_MENU_SELECT;
+                    clean_menu_text(raw, slot.text, 256);
+                    if (slot.text[0] != L'\0') {
+                        push_ring_event(&slot);
                     }
-                }
-
-                if (msg.closed || msg.text[0] != L'\0') {
-                    COPYDATASTRUCT cds;
-                    cds.dwData = MENU_COPYDATA_ID;
-                    cds.cbData = sizeof(msg);
-                    cds.lpData = &msg;
-                    DWORD_PTR res = 0;
-                    SendMessageTimeoutW(bridge, WM_COPYDATA, (WPARAM)cwp->hwnd, (LPARAM)&cds,
-                                        SMTO_ABORTIFHUNG, 100, &res);
                 }
             }
         }

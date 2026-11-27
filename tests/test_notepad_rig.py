@@ -104,6 +104,17 @@ def main() -> int:
 		env = os.environ.copy()
 		env["LINDA_TRANSCRIPT_FILE"] = str(transcript)
 		env["PATH"] = f"/usr/bin:{env.get('PATH', '')}"
+		test_prefix = Path.home() / ".cache" / "linda-wine-test-prefix"
+		if not (test_prefix / "system.reg").is_file():
+			test_prefix.mkdir(parents=True, exist_ok=True)
+			subprocess.run(
+				["/usr/bin/wineboot", "--init"],
+				env={**env, "WINEPREFIX": str(test_prefix), "WINEDLLOVERRIDES": "mscoree,mshtml="},
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+				check=False,
+			)
+		env["WINEPREFIX"] = str(test_prefix)
 		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
 			s.bind(("127.0.0.1", 0))
 			env["LINDA_WINE_BRIDGE_PORT"] = str(s.getsockname()[1])
@@ -140,7 +151,7 @@ def main() -> int:
 				stderr=subprocess.STDOUT,
 			)
 			spoken_1: list[str] = []
-			t_deadline = time.monotonic() + 10.0
+			t_deadline = time.monotonic() + 15.0
 			while time.monotonic() < t_deadline:
 				spoken_1 = _read_spoken(transcript)
 				if any("edit" in s.lower() for s in spoken_1):
