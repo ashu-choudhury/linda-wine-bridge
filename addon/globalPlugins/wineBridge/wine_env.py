@@ -15,7 +15,7 @@ class WineProcessInfo:
 	display: str | None
 	wayland_display: str | None
 	wine_bin: str
-	port: int
+	sock_path: str
 
 
 def _read_proc_environ(pid: int) -> dict[str, str]:
@@ -68,12 +68,17 @@ def is_wine_process(pid: int, app_name: str = "") -> bool:
 	return "WINEPREFIX" in env or "WINELOADER" in env
 
 
-def port_for_prefix(wine_prefix: str) -> int:
-	"""Deterministic loopback TCP port for a given WINEPREFIX."""
-	override = os.environ.get("LINDA_WINE_BRIDGE_PORT")
-	if override and override.isdigit():
-		return int(override)
-	return 47100 + (zlib.crc32(os.path.realpath(wine_prefix).encode("utf-8")) % 1000)
+def sock_for_prefix(wine_prefix: str) -> str:
+	"""Deterministic Linux AF_UNIX .sock path for a given WINEPREFIX."""
+	override = os.environ.get("LINDA_WINE_BRIDGE_SOCK")
+	if override:
+		return override
+	runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+	if not runtime_dir or not os.path.isdir(runtime_dir):
+		runtime_dir = f"/tmp/linda-wine-{os.getuid()}"
+		os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+	tag = zlib.crc32(os.path.realpath(wine_prefix).encode("utf-8")) & 0xFFFFFFFF
+	return os.path.join(runtime_dir, f"linda-wine-{tag:08x}.sock")
 
 
 def inspect_wine_process(pid: int) -> WineProcessInfo | None:
@@ -95,5 +100,5 @@ def inspect_wine_process(pid: int) -> WineProcessInfo | None:
 		display=display,
 		wayland_display=wayland_display,
 		wine_bin=wine_bin,
-		port=port_for_prefix(wine_prefix),
+		sock_path=sock_for_prefix(wine_prefix),
 	)

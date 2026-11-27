@@ -3,13 +3,12 @@
  *
  * Hooks SetWinEventHook(WINEVENT_OUTOFCONTEXT), queries MSAA (oleacc.dll),
  * UI Automation (uiautomationcore.dll), and Win32 window properties, and
- * serves newline-delimited JSON over 127.0.0.1:<port> to the Linda add-on.
+ * serves newline-delimited JSON over stdio pipes (bridged to AF_UNIX .sock by
+ * wine-a11y-sock) to the Linda add-on.
  */
 
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
 #include <ole2.h>
 #include <oleacc.h>
@@ -19,9 +18,13 @@
 #include <string.h>
 #include <wchar.h>
 
-#define DEFAULT_PORT 47110
+#ifndef BRIDGE_VERSION
+#define BRIDGE_VERSION "dev"
+#endif
+
 #define WM_CLIENT_CMD (WM_USER + 101)
 #define BRIDGE_WND_CLASS L"WineA11yBridgeMsgWnd"
+#define BRIDGE_MUTEX_NAME L"Local\\WineA11yBridgeMutex"
 #define RING_NAME L"Local\\WineA11yRing"
 #define WM_HOOK_EVENT (WM_USER + 200)
 #define RING_SLOTS 64
@@ -47,9 +50,9 @@ typedef struct {
 static HookRingBuffer *g_ring = NULL;
 static HANDLE g_ring_map = NULL;
 
-static SOCKET g_listen_sock = INVALID_SOCKET;
-static SOCKET g_client_sock = INVALID_SOCKET;
-static CRITICAL_SECTION g_sock_lock;
+static HANDLE g_stdin_handle = INVALID_HANDLE_VALUE;
+static HANDLE g_stdout_handle = INVALID_HANDLE_VALUE;
+static CRITICAL_SECTION g_io_lock;
 static IUIAutomation *g_uia = NULL;
 static volatile LONG g_running = 1;
 static DWORD g_main_tid = 0;
@@ -107,24 +110,24 @@ static void append_json_wstr(char **buf, size_t *cap, size_t *len, const wchar_t
 }
 
 static void send_line(const char *line) {
-    EnterCriticalSection(&g_sock_lock);
-    if (g_client_sock != INVALID_SOCKET) {
+    EnterCriticalSection(&g_io_lock);
+    if (g_stdout_handle != INVALID_HANDLE_VALUE) {
         size_t total = strlen(line);
         size_t sent = 0;
         while (sent < total) {
-            int n = send(g_client_sock, line + sent, (int)(total - sent), 0);
-            if (n <= 0) {
-                closesocket(g_client_sock);
-                g_client_sock = INVALID_SOCKET;
+            DWORD written = 0;
+            if (!WriteFile(g_stdout_handle, line + sent, (DWORD)(total - sent), &written, NULL) || written == 0) {
+                g_running = 0;
                 break;
             }
-            sent += (size_t)n;
+            sent += (size_t)written;
         }
-        if (g_client_sock != INVALID_SOCKET) {
-            send(g_client_sock, "\n", 1, 0);
+        if (g_running) {
+            DWORD written = 0;
+            WriteFile(g_stdout_handle, "\n", 1, &written, NULL);
         }
     }
-    LeaveCriticalSection(&g_sock_lock);
+    LeaveCriticalSection(&g_io_lock);
 }
 
 /* --- Node inspection (MSAA + UIA + Win32) --- */
@@ -341,6 +344,10 @@ static LRESULT CALLBACK bridge_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         }
         return 0;
     }
+    if (msg == WM_CLOSE) {
+        PostQuitMessage(0);
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
@@ -381,10 +388,7 @@ static void CALLBACK win_event_proc(
     if (event == EVENT_OBJECT_FOCUS) g_last_focus_hwnd = hwnd;
     else if (event == EVENT_SYSTEM_FOREGROUND) g_last_fg_hwnd = hwnd;
 
-    EnterCriticalSection(&g_sock_lock);
-    BOOL connected = (g_client_sock != INVALID_SOCKET);
-    LeaveCriticalSection(&g_sock_lock);
-    if (!connected) return;
+    if (!g_running) return;
 
     IAccessible *ev_ia = NULL;
     VARIANT ev_child;
@@ -452,8 +456,16 @@ static void handle_command(const char *json) {
     char hdr[128];
 
     if (strcmp(cmd, "ping") == 0) {
-        snprintf(hdr, sizeof(hdr), "{\"id\":%ld,\"ok\":true,\"pid\":%lu}", id, GetCurrentProcessId());
+        snprintf(hdr, sizeof(hdr), "{\"id\":%ld,\"ok\":true,\"version\":\"%s\",\"pid\":%lu}",
+                 id, BRIDGE_VERSION, GetCurrentProcessId());
         append_str(&buf, &cap, &len, hdr);
+    } else if (strcmp(cmd, "quit") == 0) {
+        snprintf(hdr, sizeof(hdr), "{\"id\":%ld,\"ok\":true}", id);
+        append_str(&buf, &cap, &len, hdr);
+        send_line(buf);
+        free(buf);
+        PostQuitMessage(0);
+        return;
     } else if (strcmp(cmd, "getFocus") == 0) {
         HWND fg = GetForegroundWindow();
         if (!fg || !IsWindow(fg)) fg = g_last_fg_hwnd;
@@ -549,29 +561,21 @@ static void handle_command(const char *json) {
     }
 }
 
-/* --- Socket accept/read background thread --- */
+/* --- Stdin reader background thread --- */
 
-static DWORD WINAPI net_thread_proc(LPVOID arg) {
+static DWORD WINAPI stdio_thread_proc(LPVOID arg) {
     (void)arg;
-    while (g_running) {
-        SOCKET cli = accept(g_listen_sock, NULL, NULL);
-        if (cli == INVALID_SOCKET) {
-            Sleep(50);
-            continue;
-        }
-        BOOL nodelay = TRUE;
-        setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
-        EnterCriticalSection(&g_sock_lock);
-        if (g_client_sock != INVALID_SOCKET) closesocket(g_client_sock);
-        g_client_sock = cli;
-        LeaveCriticalSection(&g_sock_lock);
+    char line[4096];
+    size_t pos = 0;
+    char buf[1024];
 
-        char line[4096];
-        size_t pos = 0;
-        while (g_running) {
-            char ch;
-            int n = recv(cli, &ch, 1, 0);
-            if (n <= 0) break;
+    while (g_running) {
+        DWORD nread = 0;
+        if (!ReadFile(g_stdin_handle, buf, sizeof(buf), &nread, NULL) || nread == 0) {
+            break;
+        }
+        for (DWORD i = 0; i < nread; i++) {
+            char ch = buf[i];
             if (ch == '\n') {
                 line[pos] = '\0';
                 if (pos > 0) {
@@ -579,53 +583,40 @@ static DWORD WINAPI net_thread_proc(LPVOID arg) {
                     PostThreadMessageW(g_main_tid, WM_CLIENT_CMD, 0, (LPARAM)copy);
                 }
                 pos = 0;
-            } else if (pos + 1 < sizeof(line)) {
+            } else if (ch != '\r' && pos + 1 < sizeof(line)) {
                 line[pos++] = ch;
             }
         }
-        EnterCriticalSection(&g_sock_lock);
-        if (g_client_sock == cli) {
-            closesocket(g_client_sock);
-            g_client_sock = INVALID_SOCKET;
-        }
-        LeaveCriticalSection(&g_sock_lock);
     }
+    g_running = 0;
+    PostThreadMessageW(g_main_tid, WM_QUIT, 0, 0);
     return 0;
 }
 
 int main(int argc, char **argv) {
-    int port = DEFAULT_PORT;
-    for (int i = 1; i + 1 < argc; i++) {
-        if (strcmp(argv[i], "--port") == 0) {
-            port = atoi(argv[i + 1]);
+    (void)argc;
+    (void)argv;
+
+    HANDLE inst_mutex = CreateMutexW(NULL, TRUE, BRIDGE_MUTEX_NAME);
+    if (inst_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND old_wnd = FindWindowW(BRIDGE_WND_CLASS, NULL);
+        if (old_wnd) {
+            PostMessageW(old_wnd, WM_CLOSE, 0, 0);
+        }
+        if (WaitForSingleObject(inst_mutex, 2500) != WAIT_OBJECT_0) {
+            CloseHandle(inst_mutex);
+            return 0;
         }
     }
 
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
-    InitializeCriticalSection(&g_sock_lock);
+    InitializeCriticalSection(&g_io_lock);
     g_main_tid = GetCurrentThreadId();
+    g_stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
+    g_stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
                      &IID_IUIAutomation, (void **)&g_uia);
-
-    g_listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    BOOL reuse = TRUE;
-    setsockopt(g_listen_sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((u_short)port);
-
-    if (bind(g_listen_sock, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR ||
-        listen(g_listen_sock, 4) == SOCKET_ERROR) {
-        fprintf(stderr, "wine-a11y-bridge: bind/listen failed on port %d (err=%d)\n",
-                port, WSAGetLastError());
-        return 1;
-    }
 
     g_ring_map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
                                     sizeof(HookRingBuffer), RING_NAME);
@@ -670,10 +661,10 @@ int main(int argc, char **argv) {
         0, 0, WINEVENT_OUTOFCONTEXT
     );
 
-    HANDLE net_thread = CreateThread(NULL, 0, net_thread_proc, NULL, 0, NULL);
-    printf("wine-a11y-bridge listening on 127.0.0.1:%d (hook=%p uia=%p)\n",
-           port, (void *)hook, (void *)g_uia);
-    fflush(stdout);
+    HANDLE io_thread = CreateThread(NULL, 0, stdio_thread_proc, NULL, 0, NULL);
+    fprintf(stderr, "wine-a11y-bridge stdio ready (version=%s hook=%p uia=%p)\n",
+            BRIDGE_VERSION, (void *)hook, (void *)g_uia);
+    fflush(stderr);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -695,11 +686,13 @@ int main(int argc, char **argv) {
     if (g_ring) UnmapViewOfFile(g_ring);
     if (g_ring_map) CloseHandle(g_ring_map);
     if (hook) UnhookWinEvent(hook);
-    if (g_listen_sock != INVALID_SOCKET) closesocket(g_listen_sock);
-    if (net_thread) CloseHandle(net_thread);
+    if (io_thread) CloseHandle(io_thread);
     if (g_uia) IUIAutomation_Release(g_uia);
     CoUninitialize();
-    DeleteCriticalSection(&g_sock_lock);
-    WSACleanup();
+    DeleteCriticalSection(&g_io_lock);
+    if (inst_mutex) {
+        ReleaseMutex(inst_mutex);
+        CloseHandle(inst_mutex);
+    }
     return 0;
 }

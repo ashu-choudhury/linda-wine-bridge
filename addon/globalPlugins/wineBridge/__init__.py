@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
-import socket
+import signal
 import subprocess
 import threading
 import time
@@ -17,11 +17,13 @@ import globalPluginHandler
 import queueHandler
 from logHandler import log
 
+from .bridge_version import BRIDGE_VERSION
 from .client import WineBridgeClient
 from .objects import WineNVDAObject
-from .wine_env import WineProcessInfo, inspect_wine_process, is_wine_process
+from .wine_env import WineProcessInfo, inspect_wine_process, is_wine_process, sock_for_prefix
 
 _AGENT_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge.exe")
+_SOCK_BIN = os.path.join(os.path.dirname(__file__), "wine-a11y-sock")
 
 
 def _get_x11_active_window_info() -> tuple[str | None, int, str]:
@@ -77,7 +79,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		super().__init__()
 		self._clients: dict[str, WineBridgeClient] = {}
 		self._procs: dict[str, subprocess.Popen[bytes]] = {}
-		self._ports: dict[str, int] = {}
 		self._active_prefix: str | None = None
 		self._active_linux_pid: int = 0
 		self._last_wid: str | None = None
@@ -138,14 +139,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			)
 			self._last_wid = wid
 			if is_wine:
-				info = inspect_wine_process(pid) if pid > 0 else WineProcessInfo(
-					pid=0,
-					wine_prefix=os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine"),
-					display=os.environ.get("DISPLAY"),
-					wayland_display=os.environ.get("WAYLAND_DISPLAY"),
-					wine_bin=shutil.which("wine") or "/usr/bin/wine",
-					port=47110,
-				)
+				if pid > 0:
+					info = inspect_wine_process(pid)
+				else:
+					prefix = os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine")
+					info = WineProcessInfo(
+						pid=0,
+						wine_prefix=prefix,
+						display=os.environ.get("DISPLAY"),
+						wayland_display=os.environ.get("WAYLAND_DISPLAY"),
+						wine_bin=shutil.which("wine") or "/usr/bin/wine",
+						sock_path=sock_for_prefix(prefix),
+					)
 				if info is not None:
 					self._activate_wine_prefix(info)
 			else:
@@ -234,36 +239,90 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 		nextHandler()
 
+	def _kill_outdated_bridge(
+		self,
+		sock_path: str,
+		client: WineBridgeClient | None,
+		peer_pid: int | None,
+	) -> None:
+		if client is not None:
+			try:
+				client.quit(timeout=0.3)
+			except Exception:
+				pass
+			client.close()
+		if peer_pid and peer_pid > 0:
+			try:
+				os.kill(peer_pid, signal.SIGTERM)
+			except OSError:
+				pass
+			deadline = time.monotonic() + 1.0
+			while time.monotonic() < deadline:
+				try:
+					os.kill(peer_pid, 0)
+					time.sleep(0.05)
+				except OSError:
+					break
+			else:
+				try:
+					os.kill(peer_pid, signal.SIGKILL)
+				except OSError:
+					pass
+		for path in (sock_path, f"{sock_path}.lock"):
+			try:
+				if os.path.exists(path):
+					os.unlink(path)
+			except OSError:
+				pass
+
 	def _ensure_client(self, info: WineProcessInfo) -> WineBridgeClient | None:
 		existing = self._clients.get(info.wine_prefix)
-		if existing is not None and existing.connected and existing.ping():
-			return existing
+		if existing is not None and existing.connected:
+			resp = existing.ping_info()
+			if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+				return existing
+			log.warning(
+				"wineBridge: cached bridge on %s is outdated or dead (got=%r expected=%s); replacing",
+				info.sock_path,
+				resp.get("version") if resp else None,
+				BRIDGE_VERSION,
+			)
+			self._clients.pop(info.wine_prefix, None)
+			self._kill_outdated_bridge(info.sock_path, existing, existing.peer_pid())
 
-		if not os.path.isfile(_AGENT_EXE):
-			log.warning("wineBridge: agent binary not found at %s", _AGENT_EXE)
+		if not os.path.isfile(_AGENT_EXE) or not os.path.isfile(_SOCK_BIN):
+			log.warning("wineBridge: agent binaries missing (%s, %s)", _AGENT_EXE, _SOCK_BIN)
 			return None
 
-		# Try reconnecting to an already-running agent on this prefix's port first
-		port = self._ports.get(info.wine_prefix, info.port)
-		probe_client = WineBridgeClient(
-			port=port,
-			on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
-		)
-		try:
-			probe_client.connect(timeout=0.3)
-			if probe_client.ping():
-				self._clients[info.wine_prefix] = probe_client
-				log.info("wineBridge: reconnected to existing agent on port %d", port)
-				return probe_client
-			probe_client.close()
-		except OSError:
-			pass
-
-		# Pick a guaranteed-free ephemeral port so stale Wine sockets never cause bind() failures
-		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-			s.bind(("127.0.0.1", 0))
-			port = int(s.getsockname()[1])
-		self._ports[info.wine_prefix] = port
+		# Probe an already-running single-instance bridge on this prefix's .sock file
+		if os.path.exists(info.sock_path):
+			probe_client = WineBridgeClient(
+				sock_path=info.sock_path,
+				on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
+			)
+			try:
+				probe_client.connect(timeout=0.3)
+				peer_pid = probe_client.peer_pid()
+				resp = probe_client.ping_info(timeout=0.8)
+				if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+					self._clients[info.wine_prefix] = probe_client
+					log.info(
+						"wineBridge: connected to existing up-to-date agent on %s (version=%s pid=%s)",
+						info.sock_path,
+						BRIDGE_VERSION,
+						peer_pid,
+					)
+					return probe_client
+				log.warning(
+					"wineBridge: running agent on %s is outdated (got=%r expected=%s pid=%s); killing",
+					info.sock_path,
+					resp.get("version") if resp else None,
+					BRIDGE_VERSION,
+					peer_pid,
+				)
+				self._kill_outdated_bridge(info.sock_path, probe_client, peer_pid)
+			except OSError:
+				self._kill_outdated_bridge(info.sock_path, None, None)
 
 		proc = self._procs.get(info.wine_prefix)
 		if proc is None or proc.poll() is not None:
@@ -275,32 +334,47 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				env["WAYLAND_DISPLAY"] = info.wayland_display
 			try:
 				proc = subprocess.Popen(
-					[info.wine_bin, _AGENT_EXE, "--port", str(port)],
+					[
+						_SOCK_BIN,
+						"--sock",
+						info.sock_path,
+						"--wine",
+						info.wine_bin,
+						"--agent",
+						_AGENT_EXE,
+					],
 					env=env,
 					stdout=subprocess.DEVNULL,
 					stderr=subprocess.DEVNULL,
 				)
 				self._procs[info.wine_prefix] = proc
-				log.info("wineBridge: launched agent pid=%s on port %d", proc.pid, port)
+				log.info("wineBridge: launched sock supervisor pid=%s on %s", proc.pid, info.sock_path)
 			except OSError as e:
-				log.warning("wineBridge: failed to launch agent: %s", e)
+				log.warning("wineBridge: failed to launch sock supervisor: %s", e)
 				return None
 
 		client = WineBridgeClient(
-			port=port,
+			sock_path=info.sock_path,
 			on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
 		)
-		for _ in range(30):
-			try:
-				client.connect(timeout=0.5)
-				if client.ping():
-					self._clients[info.wine_prefix] = client
-					log.info("wineBridge: connected to agent on port %d", port)
-					return client
-				client.close()
-			except OSError:
-				time.sleep(0.15)
-		log.warning("wineBridge: timed out waiting for agent on port %d", port)
+		for _ in range(40):
+			if os.path.exists(info.sock_path):
+				try:
+					client.connect(timeout=0.5)
+					resp = client.ping_info(timeout=1.0)
+					if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+						self._clients[info.wine_prefix] = client
+						log.info(
+							"wineBridge: connected to agent on %s (version=%s)",
+							info.sock_path,
+							BRIDGE_VERSION,
+						)
+						return client
+					client.close()
+				except OSError:
+					pass
+			time.sleep(0.15)
+		log.warning("wineBridge: timed out waiting for agent on %s", info.sock_path)
 		return None
 
 	def _on_wine_event(self, prefix: str, msg: dict[str, Any]) -> None:

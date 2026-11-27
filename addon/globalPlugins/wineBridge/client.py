@@ -1,25 +1,24 @@
-"""Thread-safe newline-delimited JSON TCP client for wine-a11y-bridge.exe."""
+"""Thread-safe newline-delimited JSON AF_UNIX (.sock) client for wine-a11y-bridge."""
 
 from __future__ import annotations
 
 import json
 import socket
+import struct
 import threading
 from collections.abc import Callable
 from typing import Any
 
 
 class WineBridgeClient:
-	"""Connects to wine-a11y-bridge.exe on 127.0.0.1:<port>."""
+	"""Connects to wine-a11y-sock over a Linux AF_UNIX socket file."""
 
 	def __init__(
 		self,
-		host: str = "127.0.0.1",
-		port: int = 47110,
+		sock_path: str,
 		on_event: Callable[[dict[str, Any]], None] | None = None,
 	) -> None:
-		self.host = host
-		self.port = port
+		self.sock_path = sock_path
 		self.on_event = on_event
 		self._sock: socket.socket | None = None
 		self._send_lock = threading.Lock()
@@ -33,15 +32,32 @@ class WineBridgeClient:
 	def connected(self) -> bool:
 		return self._sock is not None and not self._closed
 
+	def peer_pid(self) -> int | None:
+		"""Return the Linux PID of the AF_UNIX server peer via SO_PEERCRED."""
+		sock = self._sock
+		if sock is None:
+			return None
+		try:
+			creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+			pid, _uid, _gid = struct.unpack("3i", creds)
+			return int(pid) if pid > 0 else None
+		except OSError:
+			return None
+
 	def connect(self, timeout: float = 2.0) -> None:
-		sock = socket.create_connection((self.host, self.port), timeout=timeout)
-		sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+		sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+		sock.settimeout(timeout)
+		try:
+			sock.connect(self.sock_path)
+		except OSError:
+			sock.close()
+			raise
 		sock.settimeout(None)
 		self._sock = sock
 		self._closed = False
 		self._reader_thread = threading.Thread(
 			target=self._reader_loop,
-			name=f"WineBridgeReader-{self.port}",
+			name=f"WineBridgeReader-{self.sock_path}",
 			daemon=True,
 		)
 		self._reader_thread.start()
@@ -134,8 +150,15 @@ class WineBridgeClient:
 			_, resp = self._pending.pop(req_id, (ev, None))
 		return resp
 
+	def ping_info(self, timeout: float = 1.0) -> dict[str, Any] | None:
+		return self.request("ping", timeout=timeout)
+
 	def ping(self) -> bool:
-		resp = self.request("ping", timeout=1.0)
+		resp = self.ping_info(timeout=1.0)
+		return bool(resp and resp.get("ok"))
+
+	def quit(self, timeout: float = 0.5) -> bool:
+		resp = self.request("quit", timeout=timeout)
 		return bool(resp and resp.get("ok"))
 
 	def get_focus(self) -> dict[str, Any] | None:
