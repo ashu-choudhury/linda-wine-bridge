@@ -37,7 +37,7 @@ EOF
 	x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -mwindows -DUNICODE -D_UNICODE \
 		-DBRIDGE_VERSION="\"$ver\"" \
 		"$AGENT_SRC" -o "$AGENT_BIN" \
-		-lole32 -loleaut32 -loleacc -luuid -luiautomationcore
+		-lole32 -loleaut32 -loleacc -luuid -luiautomationcore -lrpcrt4
 	gcc -O2 -Wall -Wextra -D_GNU_SOURCE "$SOCK_SRC" -o "$SOCK_BIN"
 	echo "Built $HOOK_BIN, $AGENT_BIN, and $SOCK_BIN (version=$ver)"
 }
