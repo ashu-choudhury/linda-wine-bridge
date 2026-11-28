@@ -77,6 +77,7 @@ def main() -> int:
 		env = os.environ.copy()
 		env["LINDA_TRANSCRIPT_FILE"] = str(transcript)
 		env["PATH"] = f"/usr/bin:{env.get('PATH', '')}"
+		env["WINEPREFIX"] = str(Path.home() / ".cache" / "linda-wine-test-prefix")
 		nvda_proc = subprocess.Popen(
 			[
 				sys.executable,

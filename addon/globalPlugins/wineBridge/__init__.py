@@ -11,10 +11,12 @@ import time
 from typing import Any
 
 import api
+import braille
 import controlTypes
 import eventHandler
 import globalPluginHandler
 import queueHandler
+import speech
 from logHandler import log
 
 from .bridge_version import BRIDGE_VERSION
@@ -24,6 +26,27 @@ from .wine_env import WineProcessInfo, inspect_wine_process, is_wine_process, so
 
 _AGENT_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge.exe")
 _SOCK_BIN = os.path.join(os.path.dirname(__file__), "wine-a11y-sock")
+_CTRL64_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient64.dll")
+_CTRL32_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient32.dll")
+
+
+def _deploy_controller_dlls(wine_prefix: str) -> None:
+	"""Ensure nvdaControllerClient DLLs are available in the Wine prefix's system dirs."""
+	targets = [
+		(_CTRL64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "nvdaControllerClient64.dll")),
+		(_CTRL32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "nvdaControllerClient32.dll")),
+	]
+	for src, dst in targets:
+		if not os.path.isfile(src):
+			continue
+		dst_dir = os.path.dirname(dst)
+		if not os.path.isdir(dst_dir):
+			continue
+		try:
+			if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src):
+				shutil.copy2(src, dst)
+		except OSError:
+			pass
 
 
 def _get_x11_active_window_info() -> tuple[str | None, int, str]:
@@ -276,6 +299,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				pass
 
 	def _ensure_client(self, info: WineProcessInfo) -> WineBridgeClient | None:
+		_deploy_controller_dlls(info.wine_prefix)
 		existing = self._clients.get(info.wine_prefix)
 		if existing is not None and existing.connected:
 			resp = existing.ping_info()
@@ -389,6 +413,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			else:
 				return
 
+		if ev == "controllerSpeak":
+			text = msg.get("text")
+			if isinstance(text, str) and text:
+				queueHandler.queueFunction(queueHandler.eventQueue, speech.speakText, text)
+			return
+		if ev == "controllerCancel":
+			queueHandler.queueFunction(queueHandler.eventQueue, speech.cancelSpeech)
+			return
+		if ev == "controllerBraille":
+			text = msg.get("text")
+			if isinstance(text, str) and text:
+				queueHandler.queueFunction(queueHandler.eventQueue, braille.handler.message, text)
+			return
+
 		if ev == "typedCharacter":
 			ch = msg.get("ch")
 			if isinstance(ch, str) and ch:
@@ -408,19 +446,28 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if client is None or not isinstance(node, dict):
 			return
 
-		if ev == "valueChange":
+		if ev in ("valueChange", "stateChange", "nameChange", "caret"):
 			focus = api.getFocusObject()
-			if isinstance(focus, WineNVDAObject) and focus.hwnd == node.get("hwnd"):
+			if (
+				isinstance(focus, WineNVDAObject)
+				and focus.hwnd == node.get("hwnd")
+				and focus.idChild == int(node.get("idChild") or 0)
+				and focus.itemHandle == str(node.get("itemHandle") or "0x0")
+			):
 				focus._node = node
 				focus._last_refresh_ts = time.monotonic()
-
-		wine_obj = WineNVDAObject(client=client, node=node, linux_pid=self._active_linux_pid)
+				wine_obj = focus
+			else:
+				wine_obj = WineNVDAObject(client=client, node=node, linux_pid=self._active_linux_pid)
+		else:
+			wine_obj = WineNVDAObject(client=client, node=node, linux_pid=self._active_linux_pid)
 		nvda_ev = {
 			"focus": "gainFocus",
 			"foreground": "foreground",
 			"nameChange": "nameChange",
 			"valueChange": "valueChange",
 			"stateChange": "stateChange",
+			"caret": "caret",
 			"menuStart": "menuStart",
 			"menuEnd": "menuEnd",
 		}.get(ev)

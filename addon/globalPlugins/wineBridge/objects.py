@@ -11,42 +11,54 @@ import controlTypes
 import textInfos
 import textInfos.offsets
 from NVDAObjects import NVDAObject, NVDAObjectTextInfo
-from NVDAObjects.behaviors import EditableTextWithoutAutoSelectDetection
+from NVDAObjects.behaviors import EditableTextWithAutoSelectDetection
 
 if TYPE_CHECKING:
 	from .client import WineBridgeClient
 
 
-# MSAA role IDs -> Linda Role
+# MSAA role IDs -> Linda Role (from Win32 oleacc.h)
 _MSAA_ROLE_MAP: dict[int, controlTypes.Role] = {
+	0x02: controlTypes.Role.MENUBAR,
+	0x08: controlTypes.Role.ALERT,
 	0x09: controlTypes.Role.WINDOW,
-	0x0B: controlTypes.Role.MENUBAR,
+	0x0B: controlTypes.Role.POPUPMENU,
 	0x0C: controlTypes.Role.MENUITEM,
-	0x0D: controlTypes.Role.POPUPMENU,
-	0x10: controlTypes.Role.DIALOG,
+	0x0D: controlTypes.Role.TOOLTIP,
+	0x0E: controlTypes.Role.APPLICATION,
+	0x0F: controlTypes.Role.DOCUMENT,
+	0x10: controlTypes.Role.PANE,
 	0x12: controlTypes.Role.DIALOG,
 	0x14: controlTypes.Role.GROUPING,
+	0x16: controlTypes.Role.TOOLBAR,
 	0x17: controlTypes.Role.STATUSBAR,
 	0x18: controlTypes.Role.TABLE,
 	0x19: controlTypes.Role.TABLECOLUMNHEADER,
 	0x1A: controlTypes.Role.TABLEROWHEADER,
 	0x1C: controlTypes.Role.TABLEROW,
 	0x1D: controlTypes.Role.TABLECELL,
+	0x1E: controlTypes.Role.LINK,
 	0x21: controlTypes.Role.LIST,
 	0x22: controlTypes.Role.LISTITEM,
 	0x23: controlTypes.Role.TREEVIEW,
 	0x24: controlTypes.Role.TREEVIEWITEM,
+	0x25: controlTypes.Role.TAB,
+	0x26: controlTypes.Role.PROPERTYPAGE,
+	0x28: controlTypes.Role.GRAPHIC,
 	0x29: controlTypes.Role.STATICTEXT,
 	0x2A: controlTypes.Role.EDITABLETEXT,
 	0x2B: controlTypes.Role.BUTTON,
 	0x2C: controlTypes.Role.CHECKBOX,
 	0x2D: controlTypes.Role.RADIOBUTTON,
 	0x2E: controlTypes.Role.COMBOBOX,
+	0x2F: controlTypes.Role.COMBOBOX,
 	0x30: controlTypes.Role.PROGRESSBAR,
 	0x33: controlTypes.Role.SLIDER,
 	0x34: controlTypes.Role.SPINBUTTON,
+	0x38: controlTypes.Role.BUTTON,
+	0x39: controlTypes.Role.MENUITEM,
 	0x3C: controlTypes.Role.TABCONTROL,
-	0x3D: controlTypes.Role.TAB,
+	0x3E: controlTypes.Role.SPLITBUTTON,
 }
 
 # Win32 className fallback (used when Wine's oleacc returns generic ROLE_SYSTEM_CLIENT = 0x0A)
@@ -55,6 +67,9 @@ _CLASS_ROLE_MAP: dict[str, controlTypes.Role] = {
 	"edit": controlTypes.Role.EDITABLETEXT,
 	"richedit20w": controlTypes.Role.EDITABLETEXT,
 	"richedit20a": controlTypes.Role.EDITABLETEXT,
+	"richedit50w": controlTypes.Role.EDITABLETEXT,
+	"richedit50a": controlTypes.Role.EDITABLETEXT,
+	"richedit60w": controlTypes.Role.EDITABLETEXT,
 	"static": controlTypes.Role.STATICTEXT,
 	"combobox": controlTypes.Role.COMBOBOX,
 	"listbox": controlTypes.Role.LIST,
@@ -65,6 +80,7 @@ _CLASS_ROLE_MAP: dict[str, controlTypes.Role] = {
 	"msctls_trackbar32": controlTypes.Role.SLIDER,
 	"msctls_progress32": controlTypes.Role.PROGRESSBAR,
 	"msctls_updown32": controlTypes.Role.SPINBUTTON,
+	"syslink": controlTypes.Role.LINK,
 	"#32770": controlTypes.Role.DIALOG,
 	"#32768": controlTypes.Role.POPUPMENU,
 }
@@ -90,7 +106,12 @@ _UIA_ROLE_MAP: dict[int, controlTypes.Role] = {
 	50023: controlTypes.Role.TREEVIEW,
 	50024: controlTypes.Role.TREEVIEWITEM,
 	50026: controlTypes.Role.GROUPING,
+	50028: controlTypes.Role.TABLE,
+	50029: controlTypes.Role.DATAITEM,
+	50030: controlTypes.Role.DOCUMENT,
 	50032: controlTypes.Role.WINDOW,
+	50033: controlTypes.Role.PANE,
+	50036: controlTypes.Role.TABLE,
 }
 
 # MSAA state bitmask -> Linda State
@@ -116,7 +137,7 @@ class WineEditTextInfo(textInfos.offsets.OffsetsTextInfo):
 	def __init__(self, obj: WineNVDAObject, position: Any) -> None:
 		if position in (textInfos.POSITION_CARET, textInfos.POSITION_SELECTION):
 			now = time.monotonic()
-			if now - obj._last_refresh_ts > 0.035:
+			if now - obj._last_refresh_ts > 0.020:
 				fresh = obj.client.get_node(obj.hwnd)
 				if fresh:
 					obj._node = fresh
@@ -165,11 +186,22 @@ class WineNVDAObject(NVDAObject):
 		self._linux_pid = linux_pid
 		self._last_refresh_ts: float = time.monotonic()
 		self.hwnd: str = node.get("hwnd", "0x0")
+		self.idChild: int = int(node.get("idChild") or 0)
+		self.itemHandle: str = str(node.get("itemHandle") or "0x0")
 		super().__init__()
+
+	def _isEqual(self, other: Any) -> bool:
+		if not isinstance(other, WineNVDAObject):
+			return False
+		return (
+			self.hwnd == other.hwnd
+			and self.idChild == other.idChild
+			and self.itemHandle == other.itemHandle
+		)
 
 	def findOverlayClasses(self, clsList: list[type[NVDAObject]]) -> None:
 		if self.role == controlTypes.Role.EDITABLETEXT:
-			clsList.append(EditableTextWithoutAutoSelectDetection)
+			clsList.append(EditableTextWithAutoSelectDetection)
 		clsList.append(WineNVDAObject)
 
 	def _get_TextInfo(self):
@@ -193,11 +225,37 @@ class WineNVDAObject(NVDAObject):
 		val = self._node.get("value")
 		return str(val) if val is not None else ""
 
+	def _get_description(self) -> str:
+		desc = self._node.get("description")
+		return str(desc) if desc is not None else ""
+
+	def _get_positionInfo(self) -> dict[str, int]:
+		pos = self._node.get("pos")
+		if isinstance(pos, list) and len(pos) >= 2:
+			idx = int(pos[0])
+			total = int(pos[1])
+			level = int(pos[2]) if len(pos) >= 3 else 0
+			info: dict[str, int] = {}
+			if idx > 0 and total > 0:
+				info["indexInGroup"] = idx
+				info["similarItemsInGroup"] = total
+			if level > 0:
+				info["level"] = level
+			return info
+		return {}
+
 	def _get_role(self) -> controlTypes.Role:
 		msaa_role = int(self._node.get("role") or 0)
 		if msaa_role in _MSAA_ROLE_MAP:
 			return _MSAA_ROLE_MAP[msaa_role]
 		cls = self.windowClassName.lower()
+		if self.idChild > 0 or self.itemHandle not in ("", "0x0"):
+			if cls in ("listbox", "combolbox", "syslistview32"):
+				return controlTypes.Role.LISTITEM
+			if cls == "systreeview32":
+				return controlTypes.Role.TREEVIEWITEM
+			if cls == "systabcontrol32":
+				return controlTypes.Role.TAB
 		if cls in _CLASS_ROLE_MAP:
 			return _CLASS_ROLE_MAP[cls]
 		uia_type = int(self._node.get("uiaControlType") or 0)
@@ -219,7 +277,7 @@ class WineNVDAObject(NVDAObject):
 		return None
 
 	def _get_parent(self) -> NVDAObject | None:
-		pnode = self.client.get_parent(self.hwnd)
+		pnode = self.client.get_parent(self.hwnd, self.idChild, self.itemHandle)
 		if pnode:
 			return WineNVDAObject(client=self.client, node=pnode, linux_pid=self._linux_pid)
 		return None
@@ -227,7 +285,7 @@ class WineNVDAObject(NVDAObject):
 	def _get_children(self) -> list[NVDAObject]:
 		return [
 			WineNVDAObject(client=self.client, node=n, linux_pid=self._linux_pid)
-			for n in self.client.get_children(self.hwnd)
+			for n in self.client.get_children(self.hwnd, self.idChild)
 		]
 
 	def _get_firstChild(self) -> NVDAObject | None:
@@ -235,12 +293,16 @@ class WineNVDAObject(NVDAObject):
 		return ch[0] if ch else None
 
 	def _sibling(self, delta: int) -> NVDAObject | None:
-		pnode = self.client.get_parent(self.hwnd)
+		pnode = self.client.get_parent(self.hwnd, self.idChild, self.itemHandle)
 		if not pnode:
 			return None
-		siblings = self.client.get_children(pnode.get("hwnd", "0x0"))
+		siblings = self.client.get_children(pnode.get("hwnd", "0x0"), int(pnode.get("idChild") or 0))
 		for idx, n in enumerate(siblings):
-			if n.get("hwnd") == self.hwnd:
+			if (
+				n.get("hwnd") == self.hwnd
+				and int(n.get("idChild") or 0) == self.idChild
+				and str(n.get("itemHandle") or "0x0") == self.itemHandle
+			):
 				target = idx + delta
 				if 0 <= target < len(siblings):
 					return WineNVDAObject(client=self.client, node=siblings[target], linux_pid=self._linux_pid)
@@ -254,4 +316,4 @@ class WineNVDAObject(NVDAObject):
 		return self._sibling(-1)
 
 	def doAction(self, index: int | None = None) -> None:
-		self.client.do_action(self.hwnd)
+		self.client.do_action(self.hwnd, self.idChild, self.itemHandle)

@@ -133,10 +133,12 @@ def main() -> int:
 				time.sleep(0.25)
 
 			apps = [
-				("winecfg.exe", ["Tab"], "Wine configuration"),
-				("regedit.exe", ["Down", "Tab"], "Tree View"),
-				("taskmgr.exe", ["Tab"], "New Task"),
-				("winefile.exe", ["Tab"], "list"),
+				("winecfg.exe", ["Tab"], "Default Settings"),
+				("regedit.exe", ["Down", "Tab"], "HKEY CLASSES ROOT"),
+				("taskmgr.exe", ["ctrl+Tab", "Tab"], "New Task"),
+				("C:\\Program Files\\Windows NT\\Accessories\\wordpad.exe", ["a", "b", "c"], "Document"),
+				("control.exe", ["Down"], "Wine Control Panel"),
+				("winefile.exe", ["Tab"], "list item"),
 			]
 			for exe, keys, expected in apps:
 				before = len(_read_spoken(transcript))

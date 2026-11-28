@@ -18,6 +18,7 @@
 #define EVT_MENU_SELECT 1
 #define EVT_MENU_CLOSE  2
 #define EVT_TYPED_CHAR  3
+#define EVT_NAV_HINT    4
 
 typedef struct {
     DWORD kind;
@@ -51,7 +52,7 @@ static HookRingBuffer *get_ring(void) {
 }
 
 static void push_ring_event(const HookRingSlot *src) {
-    HWND bridge = FindWindowW(BRIDGE_WND_CLASS, NULL);
+    HWND bridge = FindWindowExW(HWND_MESSAGE, NULL, BRIDGE_WND_CLASS, NULL);
     if (!bridge) return;
     HookRingBuffer *ring = get_ring();
     if (!ring) return;
@@ -93,6 +94,27 @@ __declspec(dllexport) LRESULT CALLBACK wine_getmsg_hook_proc(int code, WPARAM wP
                 slot.text[0] = ch;
                 push_ring_event(&slot);
             }
+        } else if (m->message == WM_KEYDOWN) {
+            WPARAM vk = m->wParam;
+            if (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
+                vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT ||
+                vk == VK_SPACE || vk == VK_TAB || vk == VK_RETURN ||
+                ((GetKeyState(VK_CONTROL) & 0x8000) && (vk == 'A' || vk == 'X' || vk == 'V' || vk == 'Z'))) {
+                HookRingSlot slot;
+                memset(&slot, 0, sizeof(slot));
+                slot.kind = EVT_NAV_HINT;
+                slot.pid = GetCurrentProcessId();
+                slot.hwnd = m->hwnd;
+                slot.item = (UINT)vk;
+                push_ring_event(&slot);
+            }
+        } else if (m->message == WM_LBUTTONUP) {
+            HookRingSlot slot;
+            memset(&slot, 0, sizeof(slot));
+            slot.kind = EVT_NAV_HINT;
+            slot.pid = GetCurrentProcessId();
+            slot.hwnd = m->hwnd;
+            push_ring_event(&slot);
         }
     }
     return CallNextHookEx(NULL, code, wParam, lParam);

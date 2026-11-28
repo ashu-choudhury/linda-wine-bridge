@@ -173,6 +173,15 @@ def main() -> int:
 				f"Expected typed character echo for <html>; got {spoken_typed}; "
 				f"log={nvda_log.read_text(encoding='utf-8', errors='replace')[-1500:]}"
 			)
+			# Verify fast typing 'ashu' does not speak merged word 'as' or 'ashu'
+			cnt_ashu = len(_read_spoken(transcript))
+			subprocess.run(["/usr/bin/xdotool", "type", "--delay", "25", "ashu"], env=env, check=False)
+			time.sleep(0.5)
+			spoken_ashu = _read_spoken(transcript)[cnt_ashu:]
+			print("Step 2a2 (ashu typed):", spoken_ashu)
+			assert not any(s.lower().strip() in ("as", "ashu") for s in spoken_ashu), (
+				f"Unexpected word echo during typing: {spoken_ashu}"
+			)
 			subprocess.run(["/usr/bin/xdotool", "key", "Return"], env=env, check=False)
 			subprocess.run(["/usr/bin/xdotool", "type", "--delay", "20", "<body>"], env=env, check=False)
 			subprocess.run(["/usr/bin/xdotool", "key", "Return"], env=env, check=False)
@@ -193,6 +202,23 @@ def main() -> int:
 			assert any("body" in s.lower() or "html" in s.lower() for s in spoken_arrows), (
 				f"Expected arrow keys to read HTML lines; got {spoken_arrows}"
 			)
+
+			# 2b. Selection announcements (Shift+Right, Shift+Left, Ctrl+A)
+			count_before_sel = len(_read_spoken(transcript))
+			subprocess.run(["/usr/bin/xdotool", "key", "Home"], env=env, check=False)
+			time.sleep(0.3)
+			subprocess.run(["/usr/bin/xdotool", "key", "shift+Right"], env=env, check=False)
+			time.sleep(0.3)
+			subprocess.run(["/usr/bin/xdotool", "key", "shift+Right"], env=env, check=False)
+			time.sleep(0.3)
+			subprocess.run(["/usr/bin/xdotool", "key", "shift+Left"], env=env, check=False)
+			time.sleep(0.3)
+			subprocess.run(["/usr/bin/xdotool", "key", "ctrl+a"], env=env, check=False)
+			time.sleep(0.4)
+			spoken_sel = _read_spoken(transcript)[count_before_sel:]
+			print("Step 2b (Selection):", spoken_sel)
+			assert any("selected" in s.lower() for s in spoken_sel), f"Expected selection speech, got {spoken_sel}"
+			assert any("unselected" in s.lower() for s in spoken_sel), f"Expected unselection speech, got {spoken_sel}"
 
 			# 3. Open File menu (Alt+f) and navigate down, then Escape
 			count_before_menu = len(_read_spoken(transcript))

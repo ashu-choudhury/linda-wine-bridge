@@ -165,18 +165,18 @@ class WineBridgeClient:
 		resp = self.request("getFocus")
 		return resp.get("node") if resp and resp.get("ok") else None
 
-	def get_node(self, hwnd: str) -> dict[str, Any] | None:
-		resp = self.request("getNode", hwnd=hwnd)
+	def get_node(self, hwnd: str, id_child: int = 0, item_handle: str = "0x0") -> dict[str, Any] | None:
+		resp = self.request("getNode", hwnd=hwnd, idChild=id_child, itemHandle=item_handle)
 		return resp.get("node") if resp and resp.get("ok") else None
 
-	def get_parent(self, hwnd: str) -> dict[str, Any] | None:
-		resp = self.request("getParent", hwnd=hwnd)
+	def get_parent(self, hwnd: str, id_child: int = 0, item_handle: str = "0x0") -> dict[str, Any] | None:
+		resp = self.request("getParent", hwnd=hwnd, idChild=id_child, itemHandle=item_handle)
 		return resp.get("node") if resp and resp.get("ok") else None
 
-	def get_children(self, hwnd: str) -> list[dict[str, Any]]:
-		resp = self.request("getChildren", hwnd=hwnd)
+	def get_children(self, hwnd: str, id_child: int = 0) -> list[dict[str, Any]]:
+		resp = self.request("getChildren", hwnd=hwnd, idChild=id_child)
 		return resp.get("nodes", []) if resp and resp.get("ok") else []
 
-	def do_action(self, hwnd: str) -> bool:
-		resp = self.request("doAction", hwnd=hwnd)
+	def do_action(self, hwnd: str, id_child: int = 0, item_handle: str = "0x0") -> bool:
+		resp = self.request("doAction", hwnd=hwnd, idChild=id_child, itemHandle=item_handle)
 		return bool(resp and resp.get("ok"))
