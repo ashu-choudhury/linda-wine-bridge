@@ -17,8 +17,10 @@ LINDA_ROOT = Path("/home/osboxes/linda")
 BRIDGE_ADDON_SRC = ROOT / "addon"
 
 GAME_C = r"""
+#define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <sapi.h>
 
 typedef unsigned long (__stdcall *fn_test)(void);
 typedef unsigned long (__stdcall *fn_speak)(const wchar_t *);
@@ -43,6 +45,15 @@ static LRESULT CALLBACK wproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 if (pBraille) pBraille(L"HP: 100");
             }
         }
+        ISpVoice *pVoice = NULL;
+        if (SUCCEEDED(CoCreateInstance(&CLSID_SpVoice, NULL, CLSCTX_ALL, &IID_ISpVoice, (void **)&pVoice)) && pVoice) {
+            ISpObjectToken *pTok = NULL;
+            if (SUCCEEDED(ISpVoice_GetVoice(pVoice, &pTok)) && pTok) {
+                ISpObjectToken_Release(pTok);
+                ISpVoice_Speak(pVoice, L"Manamon SAPI 5 voice works!", 0, NULL);
+            }
+            ISpVoice_Release(pVoice);
+        }
         return 0;
     }
     if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
@@ -51,6 +62,7 @@ static LRESULT CALLBACK wproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hp, LPWSTR lp, int nShow) {
     (void)hp; (void)lp;
+    CoInitialize(NULL);
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = wproc;
     wc.hInstance = hInst;
@@ -149,6 +161,9 @@ def main() -> int:
 				"-o",
 				str(exe_path),
 				"-luser32",
+				"-lole32",
+				"-luuid",
+				"-lsapi",
 			],
 			check=True,
 		)
@@ -195,14 +210,19 @@ def main() -> int:
 			spoken: list[str] = []
 			while time.monotonic() < t_end:
 				spoken = _read_spoken(transcript)
-				if any("audio game ready" in s.lower() for s in spoken) and any("score" in s.lower() for s in spoken):
+				if (
+					any("audio game ready" in s.lower() for s in spoken)
+					and any("score" in s.lower() for s in spoken)
+					and any("manamon" in s.lower() for s in spoken)
+				):
 					break
 				time.sleep(0.25)
 
 			print("Controller spoken:", spoken)
 			assert any("audio game ready" in s.lower() for s in spoken), f"Missing controllerSpeak: {spoken}"
 			assert any("score" in s.lower() and "100" in s.lower() for s in spoken), f"Missing controllerSpeak SSML: {spoken}"
-			print("ALL NVDA CONTROLLER PROTOCOL TESTS PASSED!")
+			assert any("manamon" in s.lower() for s in spoken), f"Missing SAPI5 ISpVoice speech: {spoken}"
+			print("ALL NVDA CONTROLLER + SAPI 5 TESTS PASSED!")
 			return 0
 		finally:
 			if wine_proc is not None and wine_proc.poll() is None:

@@ -28,14 +28,19 @@ _AGENT_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge.exe")
 _SOCK_BIN = os.path.join(os.path.dirname(__file__), "wine-a11y-sock")
 _CTRL64_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient64.dll")
 _CTRL32_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient32.dll")
+_SAPI64_DLL = os.path.join(os.path.dirname(__file__), "wine-sapi-tts64.dll")
+_SAPI32_DLL = os.path.join(os.path.dirname(__file__), "wine-sapi-tts32.dll")
 
 
-def _deploy_controller_dlls(wine_prefix: str) -> None:
-	"""Ensure nvdaControllerClient DLLs are available in the Wine prefix's system dirs."""
+def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
+	"""Ensure nvdaControllerClient and SAPI5 TTS DLLs are deployed & registered in the prefix."""
 	targets = [
 		(_CTRL64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "nvdaControllerClient64.dll")),
 		(_CTRL32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "nvdaControllerClient32.dll")),
+		(_SAPI64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-sapi-tts64.dll")),
+		(_SAPI32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-sapi-tts32.dll")),
 	]
+	sapi_updated = False
 	for src, dst in targets:
 		if not os.path.isfile(src):
 			continue
@@ -45,8 +50,24 @@ def _deploy_controller_dlls(wine_prefix: str) -> None:
 		try:
 			if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src):
 				shutil.copy2(src, dst)
+				if "wine-sapi-tts" in dst:
+					sapi_updated = True
 		except OSError:
 			pass
+	if sapi_updated:
+		env = os.environ.copy()
+		env["WINEPREFIX"] = wine_prefix
+		for dll_name in ("wine-sapi-tts64.dll", "wine-sapi-tts32.dll"):
+			if os.path.isfile(os.path.join(wine_prefix, "drive_c", "windows", "system32" if "64" in dll_name else "syswow64", dll_name)):
+				try:
+					subprocess.Popen(
+						[wine_bin, "regsvr32", "/s", dll_name],
+						env=env,
+						stdout=subprocess.DEVNULL,
+						stderr=subprocess.DEVNULL,
+					)
+				except OSError:
+					pass
 
 
 def _get_x11_active_window_info() -> tuple[str | None, int, str]:
@@ -299,7 +320,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				pass
 
 	def _ensure_client(self, info: WineProcessInfo) -> WineBridgeClient | None:
-		_deploy_controller_dlls(info.wine_prefix)
+		_deploy_controller_dlls(info.wine_prefix, info.wine_bin)
 		existing = self._clients.get(info.wine_prefix)
 		if existing is not None and existing.connected:
 			resp = existing.ping_info()
