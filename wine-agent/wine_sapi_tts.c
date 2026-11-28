@@ -18,6 +18,7 @@
 #include <mmreg.h>
 #include <sapi.h>
 #include <wchar.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 

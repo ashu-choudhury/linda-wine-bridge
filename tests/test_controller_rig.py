@@ -31,7 +31,13 @@ typedef unsigned long (__stdcall *fn_ssml)(const wchar_t *, int, int, int);
 static LRESULT CALLBACK wproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_TIMER && wParam == 1) {
         KillTimer(hwnd, 1);
-        HMODULE dll = LoadLibraryW(L"nvdaControllerClient64.dll");
+        HMODULE dll = LoadLibraryW(
+#ifdef _WIN64
+            L"nvdaControllerClient64.dll"
+#else
+            L"nvdaControllerClient32.dll"
+#endif
+        );
         if (dll) {
             fn_test pTest = (fn_test)GetProcAddress(dll, "nvdaController_testIfRunning");
             fn_speak pSpeak = (fn_speak)GetProcAddress(dll, "nvdaController_speakText");
@@ -168,6 +174,27 @@ def main() -> int:
 			check=True,
 		)
 
+		exe32_path = tmp_path / "audio_game32.exe"
+		subprocess.run(
+			[
+				"i686-w64-mingw32-gcc",
+				"-O2",
+				"-Wall",
+				"-Wextra",
+				"-DUNICODE",
+				"-D_UNICODE",
+				"-municode",
+				str(c_path),
+				"-o",
+				str(exe32_path),
+				"-luser32",
+				"-lole32",
+				"-luuid",
+				"-lsapi",
+			],
+			check=True,
+		)
+
 		cfg_dir = tmp_path / "config"
 		cfg_dir.mkdir()
 		(cfg_dir / "nvda.ini").write_text(CONFIG, encoding="utf-8")
@@ -218,11 +245,32 @@ def main() -> int:
 					break
 				time.sleep(0.25)
 
-			print("Controller spoken:", spoken)
+			print("Controller 64-bit spoken:", spoken)
 			assert any("audio game ready" in s.lower() for s in spoken), f"Missing controllerSpeak: {spoken}"
 			assert any("score" in s.lower() and "100" in s.lower() for s in spoken), f"Missing controllerSpeak SSML: {spoken}"
-			assert any("manamon" in s.lower() for s in spoken), f"Missing SAPI5 ISpVoice speech: {spoken}"
-			print("ALL NVDA CONTROLLER + SAPI 5 TESTS PASSED!")
+			assert any("manamon" in s.lower() for s in spoken), f"Missing 64-bit SAPI5 ISpVoice speech: {spoken}"
+
+			if wine_proc is not None and wine_proc.poll() is None:
+				wine_proc.terminate()
+				wine_proc.wait(timeout=3)
+
+			# Now test 32-bit WoW64 (nvdaControllerClient32.dll + wine-sapi-tts32.dll)
+			before_32 = len(_read_spoken(transcript))
+			wine_proc = subprocess.Popen(["/usr/bin/wine", str(exe32_path)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+			t_end = time.monotonic() + 12.0
+			spoken32: list[str] = []
+			while time.monotonic() < t_end:
+				spoken32 = _read_spoken(transcript)[before_32:]
+				if (
+					any("audio game ready" in s.lower() for s in spoken32)
+					and any("manamon" in s.lower() for s in spoken32)
+				):
+					break
+				time.sleep(0.25)
+			print("Controller 32-bit spoken:", spoken32)
+			assert any("audio game ready" in s.lower() for s in spoken32), f"Missing 32-bit controllerSpeak: {spoken32}"
+			assert any("manamon" in s.lower() for s in spoken32), f"Missing 32-bit SAPI5 ISpVoice speech: {spoken32}"
+			print("ALL 64-BIT & 32-BIT NVDA CONTROLLER + SAPI 5 TESTS PASSED!")
 			return 0
 		finally:
 			if wine_proc is not None and wine_proc.poll() is None:

@@ -57,11 +57,15 @@ def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
 	if sapi_updated:
 		env = os.environ.copy()
 		env["WINEPREFIX"] = wine_prefix
-		for dll_name in ("wine-sapi-tts64.dll", "wine-sapi-tts32.dll"):
-			if os.path.isfile(os.path.join(wine_prefix, "drive_c", "windows", "system32" if "64" in dll_name else "syswow64", dll_name)):
+		reg_cmds = [
+			(os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-sapi-tts64.dll"), [wine_bin, "regsvr32", "/s", "wine-sapi-tts64.dll"]),
+			(os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-sapi-tts32.dll"), [wine_bin, "C:\\windows\\syswow64\\regsvr32.exe", "/s", "C:\\windows\\syswow64\\wine-sapi-tts32.dll"]),
+		]
+		for dll_path, cmd in reg_cmds:
+			if os.path.isfile(dll_path):
 				try:
 					subprocess.Popen(
-						[wine_bin, "regsvr32", "/s", dll_name],
+						cmd,
 						env=env,
 						stdout=subprocess.DEVNULL,
 						stderr=subprocess.DEVNULL,
