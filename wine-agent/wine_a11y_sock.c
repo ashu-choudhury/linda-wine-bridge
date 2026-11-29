@@ -121,8 +121,10 @@ int main(int argc, char **argv) {
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
 
-    if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
-        listen(listen_fd, 4) < 0) {
+    mode_t old_umask = umask(0077);
+    int bind_res = bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr));
+    umask(old_umask);
+    if (bind_res < 0 || listen(listen_fd, 4) < 0) {
         perror("wine-a11y-sock: bind/listen");
         close(listen_fd);
         unlink(sock_path);

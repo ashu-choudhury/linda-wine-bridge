@@ -30,15 +30,19 @@ _CTRL64_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient64.dl
 _CTRL32_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient32.dll")
 _SAPI64_DLL = os.path.join(os.path.dirname(__file__), "wine-sapi-tts64.dll")
 _SAPI32_DLL = os.path.join(os.path.dirname(__file__), "wine-sapi-tts32.dll")
+_HOOK64_DLL = os.path.join(os.path.dirname(__file__), "wine-a11y-hook.dll")
+_HOOK32_DLL = os.path.join(os.path.dirname(__file__), "wine-a11y-hook32.dll")
 
 
 def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
-	"""Ensure nvdaControllerClient and SAPI5 TTS DLLs are deployed & registered in the prefix."""
+	"""Ensure nvdaControllerClient, SAPI5 TTS, and hook DLLs are deployed & registered in the prefix."""
 	targets = [
 		(_CTRL64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "nvdaControllerClient64.dll")),
 		(_CTRL32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "nvdaControllerClient32.dll")),
 		(_SAPI64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-sapi-tts64.dll")),
 		(_SAPI32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-sapi-tts32.dll")),
+		(_HOOK64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-a11y-hook.dll")),
+		(_HOOK32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-a11y-hook32.dll")),
 	]
 	sapi_updated = False
 	for src, dst in targets:
@@ -201,7 +205,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					)
 				if info is not None:
 					self._activate_wine_prefix(info)
-			else:
+			elif pid > 0 or wm_class:
 				self._active_prefix = None
 
 	def _watch_foreground_loop(self) -> None:
@@ -270,18 +274,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			info = inspect_wine_process(pid)
 			if info is not None:
 				self._active_prefix = info.wine_prefix
+				self._active_linux_pid = pid
 				client = self._ensure_client(info)
 				if client is not None:
 					focus_node = client.get_focus()
 					if focus_node:
 						wine_obj = WineNVDAObject(client=client, node=focus_node, linux_pid=pid)
 						eventHandler.queueEvent("gainFocus", wine_obj)
-						return
+					return
 		else:
 			# If a Wine window is genuinely active on X11, suppress stray AtSpi
 			# focus events (such as "Desktop") from stealing focus away from Wine.
-			_, x_pid, x_cls = _get_x11_active_window_info()
+			wid, x_pid, x_cls = _get_x11_active_window_info()
 			if _is_x11_wine_window(x_pid, x_cls):
+				return
+			if self._active_prefix is not None and wid is not None and x_pid == 0 and not x_cls:
 				return
 			self._active_prefix = None
 

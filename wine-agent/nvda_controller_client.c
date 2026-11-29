@@ -69,6 +69,7 @@ static unsigned long send_ctrl(DWORD kind, const wchar_t *text) {
     } else {
         ring->slots[idx].text[0] = L'\0';
     }
+    MemoryBarrier();
     PostMessageW(bridge, WM_CTRL_EVENT, (WPARAM)idx, 0);
     return ERROR_SUCCESS;
 }

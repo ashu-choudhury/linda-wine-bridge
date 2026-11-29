@@ -20,10 +20,11 @@
 #define EVT_TYPED_CHAR  3
 #define EVT_NAV_HINT    4
 
+#pragma pack(push, 8)
 typedef struct {
     DWORD kind;
     DWORD pid;
-    HWND hwnd;
+    ULONGLONG hwnd_val;
     UINT item;
     UINT flags;
     wchar_t text[256];
@@ -31,8 +32,10 @@ typedef struct {
 
 typedef struct {
     volatile LONG write_idx;
+    DWORD pad0;
     HookRingSlot slots[RING_SLOTS];
 } HookRingBuffer;
+#pragma pack(pop)
 
 static HookRingBuffer *g_ring = NULL;
 static HANDLE g_map = NULL;
@@ -58,6 +61,7 @@ static void push_ring_event(const HookRingSlot *src) {
     if (!ring) return;
     LONG idx = (InterlockedIncrement(&ring->write_idx) - 1) & (RING_SLOTS - 1);
     ring->slots[idx] = *src;
+    MemoryBarrier();
     PostMessageW(bridge, WM_HOOK_EVENT, (WPARAM)idx, 0);
 }
 
@@ -90,7 +94,7 @@ __declspec(dllexport) LRESULT CALLBACK wine_getmsg_hook_proc(int code, WPARAM wP
                 memset(&slot, 0, sizeof(slot));
                 slot.kind = EVT_TYPED_CHAR;
                 slot.pid = GetCurrentProcessId();
-                slot.hwnd = m->hwnd;
+                slot.hwnd_val = (ULONGLONG)(ULONG_PTR)m->hwnd;
                 slot.text[0] = ch;
                 push_ring_event(&slot);
             }
@@ -104,7 +108,7 @@ __declspec(dllexport) LRESULT CALLBACK wine_getmsg_hook_proc(int code, WPARAM wP
                 memset(&slot, 0, sizeof(slot));
                 slot.kind = EVT_NAV_HINT;
                 slot.pid = GetCurrentProcessId();
-                slot.hwnd = m->hwnd;
+                slot.hwnd_val = (ULONGLONG)(ULONG_PTR)m->hwnd;
                 slot.item = (UINT)vk;
                 push_ring_event(&slot);
             }
@@ -113,7 +117,7 @@ __declspec(dllexport) LRESULT CALLBACK wine_getmsg_hook_proc(int code, WPARAM wP
             memset(&slot, 0, sizeof(slot));
             slot.kind = EVT_NAV_HINT;
             slot.pid = GetCurrentProcessId();
-            slot.hwnd = m->hwnd;
+            slot.hwnd_val = (ULONGLONG)(ULONG_PTR)m->hwnd;
             push_ring_event(&slot);
         }
     }
@@ -127,7 +131,7 @@ __declspec(dllexport) LRESULT CALLBACK wine_menu_hook_proc(int code, WPARAM wPar
             HookRingSlot slot;
             memset(&slot, 0, sizeof(slot));
             slot.pid = GetCurrentProcessId();
-            slot.hwnd = cwp->hwnd;
+            slot.hwnd_val = (ULONGLONG)(ULONG_PTR)cwp->hwnd;
             slot.item = LOWORD(cwp->wParam);
             slot.flags = HIWORD(cwp->wParam);
             HMENU hMenu = (HMENU)cwp->lParam;

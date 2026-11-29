@@ -180,3 +180,11 @@ class WineBridgeClient:
 	def do_action(self, hwnd: str, id_child: int = 0, item_handle: str = "0x0") -> bool:
 		resp = self.request("doAction", hwnd=hwnd, idChild=id_child, itemHandle=item_handle)
 		return bool(resp and resp.get("ok"))
+
+	def set_sel(self, hwnd: str, start: int, end: int) -> bool:
+		resp = self.request("setSel", hwnd=hwnd, start=start, end=end)
+		return bool(resp and resp.get("ok"))
+
+	def set_value(self, hwnd: str, value: str, id_child: int = 0) -> bool:
+		resp = self.request("setValue", hwnd=hwnd, idChild=id_child, value=value)
+		return bool(resp and resp.get("ok"))

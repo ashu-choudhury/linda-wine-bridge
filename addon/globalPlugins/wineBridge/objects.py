@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 # MSAA role IDs -> Linda Role (from Win32 oleacc.h)
 _MSAA_ROLE_MAP: dict[int, controlTypes.Role] = {
 	0x02: controlTypes.Role.MENUBAR,
+	0x03: controlTypes.Role.SCROLLBAR,
 	0x08: controlTypes.Role.ALERT,
 	0x09: controlTypes.Role.WINDOW,
 	0x0B: controlTypes.Role.POPUPMENU,
@@ -30,6 +31,7 @@ _MSAA_ROLE_MAP: dict[int, controlTypes.Role] = {
 	0x10: controlTypes.Role.PANE,
 	0x12: controlTypes.Role.DIALOG,
 	0x14: controlTypes.Role.GROUPING,
+	0x15: controlTypes.Role.SEPARATOR,
 	0x16: controlTypes.Role.TOOLBAR,
 	0x17: controlTypes.Role.STATUSBAR,
 	0x18: controlTypes.Role.TABLE,
@@ -55,6 +57,7 @@ _MSAA_ROLE_MAP: dict[int, controlTypes.Role] = {
 	0x30: controlTypes.Role.PROGRESSBAR,
 	0x33: controlTypes.Role.SLIDER,
 	0x34: controlTypes.Role.SPINBUTTON,
+	0x36: controlTypes.Role.ANIMATION,
 	0x38: controlTypes.Role.BUTTON,
 	0x39: controlTypes.Role.MENUITEM,
 	0x3C: controlTypes.Role.TABCONTROL,
@@ -81,6 +84,18 @@ _CLASS_ROLE_MAP: dict[str, controlTypes.Role] = {
 	"msctls_progress32": controlTypes.Role.PROGRESSBAR,
 	"msctls_updown32": controlTypes.Role.SPINBUTTON,
 	"syslink": controlTypes.Role.LINK,
+	"toolbarwindow32": controlTypes.Role.TOOLBAR,
+	"rebarwindow32": controlTypes.Role.TOOLBAR,
+	"sysheader32": controlTypes.Role.TABLECOLUMNHEADER,
+	"sysdatetimepick32": controlTypes.Role.COMBOBOX,
+	"sysmonthcal32": controlTypes.Role.CALENDAR,
+	"sysipaddress32": controlTypes.Role.EDITABLETEXT,
+	"msctls_hotkey32": controlTypes.Role.EDITABLETEXT,
+	"msctls_netaddress": controlTypes.Role.EDITABLETEXT,
+	"comboboxex32": controlTypes.Role.COMBOBOX,
+	"sysanimate32": controlTypes.Role.ANIMATION,
+	"scrollbar": controlTypes.Role.SCROLLBAR,
+	"tooltips_class32": controlTypes.Role.TOOLTIP,
 	"#32770": controlTypes.Role.DIALOG,
 	"#32768": controlTypes.Role.POPUPMENU,
 }
@@ -88,30 +103,45 @@ _CLASS_ROLE_MAP: dict[str, controlTypes.Role] = {
 # UIA ControlTypeId fallback
 _UIA_ROLE_MAP: dict[int, controlTypes.Role] = {
 	50000: controlTypes.Role.BUTTON,
+	50001: controlTypes.Role.CALENDAR,
 	50002: controlTypes.Role.CHECKBOX,
 	50003: controlTypes.Role.COMBOBOX,
 	50004: controlTypes.Role.EDITABLETEXT,
+	50005: controlTypes.Role.LINK,
+	50006: controlTypes.Role.GRAPHIC,
 	50007: controlTypes.Role.LISTITEM,
 	50008: controlTypes.Role.LIST,
 	50009: controlTypes.Role.MENUBAR,
 	50010: controlTypes.Role.MENUITEM,
+	50011: controlTypes.Role.POPUPMENU,
 	50012: controlTypes.Role.PROGRESSBAR,
 	50013: controlTypes.Role.RADIOBUTTON,
+	50014: controlTypes.Role.SCROLLBAR,
 	50015: controlTypes.Role.SLIDER,
 	50016: controlTypes.Role.SPINBUTTON,
 	50017: controlTypes.Role.STATUSBAR,
 	50018: controlTypes.Role.TABCONTROL,
 	50019: controlTypes.Role.TAB,
 	50020: controlTypes.Role.STATICTEXT,
+	50021: controlTypes.Role.TOOLBAR,
+	50022: controlTypes.Role.TOOLTIP,
 	50023: controlTypes.Role.TREEVIEW,
 	50024: controlTypes.Role.TREEVIEWITEM,
+	50025: controlTypes.Role.UNKNOWN,
 	50026: controlTypes.Role.GROUPING,
+	50027: controlTypes.Role.THUMB,
 	50028: controlTypes.Role.TABLE,
 	50029: controlTypes.Role.DATAITEM,
 	50030: controlTypes.Role.DOCUMENT,
+	50031: controlTypes.Role.SPLITBUTTON,
 	50032: controlTypes.Role.WINDOW,
 	50033: controlTypes.Role.PANE,
+	50034: controlTypes.Role.TABLECOLUMNHEADER,
+	50035: controlTypes.Role.TABLECOLUMNHEADER,
 	50036: controlTypes.Role.TABLE,
+	50037: controlTypes.Role.TITLEBAR,
+	50038: controlTypes.Role.SEPARATOR,
+	50040: controlTypes.Role.TOOLBAR,
 }
 
 # MSAA state bitmask -> Linda State
@@ -168,10 +198,10 @@ class WineEditTextInfo(textInfos.offsets.OffsetsTextInfo):
 		return (0, 0)
 
 	def _setCaretOffset(self, offset: int) -> None:
-		pass
+		self.obj.client.set_sel(self.obj.hwnd, offset, offset)
 
 	def _setSelectionOffsets(self, start: int, end: int) -> None:
-		pass
+		self.obj.client.set_sel(self.obj.hwnd, start, end)
 
 	def allowMoveToUnitOffsetPastEnd(self, unit: str) -> bool:
 		return True
@@ -229,6 +259,34 @@ class WineNVDAObject(NVDAObject):
 		desc = self._node.get("description")
 		return str(desc) if desc is not None else ""
 
+	def _get_keyboardShortcut(self) -> str:
+		sc = self._node.get("shortcut")
+		return str(sc) if sc is not None else ""
+
+	def _get_rowNumber(self) -> int | None:
+		tbl = self._node.get("table")
+		if isinstance(tbl, dict) and tbl.get("row"):
+			return int(tbl["row"])
+		return None
+
+	def _get_columnNumber(self) -> int | None:
+		tbl = self._node.get("table")
+		if isinstance(tbl, dict) and tbl.get("col"):
+			return int(tbl["col"])
+		return None
+
+	def _get_rowSpan(self) -> int | None:
+		tbl = self._node.get("table")
+		if isinstance(tbl, dict) and tbl.get("rowSpan"):
+			return int(tbl["rowSpan"])
+		return None
+
+	def _get_columnSpan(self) -> int | None:
+		tbl = self._node.get("table")
+		if isinstance(tbl, dict) and tbl.get("colSpan"):
+			return int(tbl["colSpan"])
+		return None
+
 	def _get_positionInfo(self) -> dict[str, int]:
 		pos = self._node.get("pos")
 		if isinstance(pos, list) and len(pos) >= 2:
@@ -256,6 +314,10 @@ class WineNVDAObject(NVDAObject):
 				return controlTypes.Role.TREEVIEWITEM
 			if cls == "systabcontrol32":
 				return controlTypes.Role.TAB
+			if cls == "toolbarwindow32":
+				return controlTypes.Role.BUTTON
+			if cls == "sysheader32":
+				return controlTypes.Role.TABLECOLUMNHEADER
 		if cls in _CLASS_ROLE_MAP:
 			return _CLASS_ROLE_MAP[cls]
 		uia_type = int(self._node.get("uiaControlType") or 0)
@@ -317,3 +379,6 @@ class WineNVDAObject(NVDAObject):
 
 	def doAction(self, index: int | None = None) -> None:
 		self.client.do_action(self.hwnd, self.idChild, self.itemHandle)
+
+	def setValue(self, value: str) -> None:
+		self.client.set_value(self.hwnd, value, self.idChild)

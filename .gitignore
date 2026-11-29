@@ -7,4 +7,5 @@ __pycache__/
 addon/globalPlugins/wineBridge/bridge_version.py
 addon/globalPlugins/wineBridge/wine-a11y-sock
 addon/globalPlugins/wineBridge/wine-a11y-bridge.exe
+addon/globalPlugins/wineBridge/wine-a11y-hook32.exe
 addon/globalPlugins/wineBridge/*.dll
